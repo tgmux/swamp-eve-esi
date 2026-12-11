@@ -319,18 +319,23 @@ Deno.test("lookupInBatches batches, dedupes and isolates bad ids", async () => {
   assert(result.failedRequests > 2);
 });
 
-Deno.test("lookupInBatches gives up after maxFailedRequests", async () => {
-  await assertRejects(
-    () =>
-      lookupInBatches<number>(
-        [...Array(64).keys()],
-        64,
-        () => Promise.reject(new EsiError("bad", 400, "u", "")),
-        () => true,
-        5,
-      ),
-    Error,
-    "gave up isolating",
+Deno.test("lookupInBatches stops at maxFailedRequests but keeps what it has", async () => {
+  const result = await lookupInBatches<number>(
+    [...Array(3000).keys()].map((i) => i + 1),
+    1000,
+    (batch) =>
+      batch.some((id) => id > 1000 && id % 97 === 0)
+        ? Promise.reject(new EsiError("bad", 400, "u", ""))
+        : Promise.resolve(batch),
+    (e) => e instanceof EsiError,
+    3,
+  );
+  assertEquals(result.failedRequests, 3);
+  assert(result.results.length >= 1000, "first batch kept");
+  assert(result.unprocessed.includes(3000), "later batches left unprocessed");
+  assertEquals(
+    result.results.length + result.rejected.length + result.unprocessed.length,
+    3000,
   );
 });
 
@@ -346,4 +351,121 @@ Deno.test("lookupInBatches rethrows errors that are not bad input", async () => 
     Error,
     "network",
   );
+});
+
+// --- Regression tests from the independent review (2026-12-11) ---
+
+Deno.test("Retry-After as an HTTP-date is honoured, not cut to 60 s", async () => {
+  const clock = fakeClock();
+  const in15 = new Date(clock.now() + 900_000).toUTCString();
+  const esi = fakeEsi(() => json({ error: "x" }, 429, { "Retry-After": in15 }));
+  const c = client(esi, clock, { maxWaitSeconds: 120 });
+  const err = await assertRejects(() => c.get("/status"), EsiHoldError);
+  assertEquals(esi.seen.length, 1);
+  assert(err.until >= clock.now() + 899_000, "held for the full 15 min");
+});
+
+Deno.test("an unparseable Retry-After is not retried", async () => {
+  const esi = fakeEsi(() =>
+    json({ error: "x" }, 429, { "Retry-After": "soon" })
+  );
+  const c = client(esi, fakeClock());
+  await assertRejects(() => c.get("/status"), EsiHoldError);
+  assertEquals(esi.seen.length, 1);
+});
+
+Deno.test("420 pauses for the error window when it is longer than 60 s", async () => {
+  const clock = fakeClock();
+  const esi = fakeEsi(() =>
+    json({ error: "limited" }, 420, { "X-Esi-Error-Limit-Reset": "90" })
+  );
+  const err = await assertRejects(
+    () => client(esi, clock, { maxWaitSeconds: 60 }).get("/status"),
+    EsiHoldError,
+  );
+  assertEquals(err.until, clock.now() + 90_000);
+});
+
+Deno.test("encoded dot segments cannot escape a base path", () => {
+  const c = client(fakeEsi(), fakeClock(), {
+    baseUrl: "https://proxy.example/esi",
+  });
+  for (const bad of ["/%2e%2e/admin", "/%2E%2e/x", "/a%2fb", "/a%5cb"]) {
+    assertThrows(() => c.buildUrl(bad), Error, "invalid ESI path");
+  }
+  assertEquals(c.buildUrl("/status"), "https://proxy.example/esi/status");
+});
+
+Deno.test("expiry is measured with ESI's Date, so local clock skew does not matter", async () => {
+  const clock = fakeClock(); // local clock: 12:00:00
+  const esi = fakeEsi(() =>
+    json({}, 200, {
+      // ESI's clock runs 10 minutes ahead; the copy is good for 5 minutes.
+      "Date": "Fri, 11 Dec 2026 12:10:00 GMT",
+      "Expires": "Fri, 11 Dec 2026 12:15:00 GMT",
+    })
+  );
+  const resp = await client(esi, clock).get("/status");
+  assertEquals(resp.expiresAt, "2026-12-11T12:05:00.000Z");
+});
+
+Deno.test("getAllPages refuses pages from different snapshots", async () => {
+  const esi = fakeEsi(
+    () =>
+      json([1], 200, {
+        "X-Pages": "3",
+        "Last-Modified": "Fri, 11 Dec 2026 11:00:00 GMT",
+      }),
+    () =>
+      json([2], 200, {
+        "X-Pages": "2",
+        "Last-Modified": "Fri, 11 Dec 2026 11:05:00 GMT",
+      }),
+  );
+  await assertRejects(
+    () => client(esi, fakeClock()).getAllPages("/alliances"),
+    Error,
+    "changed while paging",
+  );
+  assertEquals(esi.seen.length, 2);
+});
+
+Deno.test("lookupInBatches does not resend a half already known to be bad", async () => {
+  let failures = 0;
+  let calls = 0;
+  const result = await lookupInBatches<number>(
+    [...Array(1000).keys()].map((i) => i + 1),
+    1000,
+    (batch) => {
+      calls++;
+      if (batch.includes(1000)) {
+        failures++;
+        return Promise.reject(new EsiError("bad", 404, "u", ""));
+      }
+      return Promise.resolve(batch);
+    },
+    () => true,
+  );
+  assertEquals(result.rejected, [1000]);
+  assertEquals(result.results.length, 999);
+  // Only the first request fails: each clean left half proves the right half bad.
+  assertEquals(failures, 1);
+  assertEquals(calls, 10); // the final single id is known bad and never sent
+});
+
+Deno.test("lookupInBatches isolates two bad ids in one batch of 1000", async () => {
+  const bad = new Set([13, 777]);
+  const result = await lookupInBatches<number>(
+    [...Array(1000).keys()].map((i) => i + 1),
+    1000,
+    (batch) =>
+      batch.some((id) => bad.has(id))
+        ? Promise.reject(new EsiError("bad", 400, "u", ""))
+        : Promise.resolve(batch),
+    () => true,
+  );
+  assertEquals(result.rejected.sort((a, b) => a - b), [13, 777]);
+  assertEquals(result.results.length, 998);
+  assertEquals(result.unprocessed, []);
+  assert(result.failedRequests <= 21);
 });

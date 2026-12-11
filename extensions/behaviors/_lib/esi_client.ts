@@ -235,6 +235,35 @@ function dateHeader(headers: Headers, name: string): string | null {
   return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
 
+/**
+ * `Expires` as ISO-8601, measured on our clock: ESI's `Expires` minus its
+ * `Date` (the cache lifetime) added to `now`, so a skewed local clock neither
+ * serves stale copies nor refetches early. Falls back to `Expires` as sent.
+ */
+function expiresOf(headers: Headers, now: number): string | null {
+  const expires = dateHeader(headers, "Expires");
+  const date = dateHeader(headers, "Date");
+  if (expires === null || date === null) return expires;
+  const lifetime = Date.parse(expires) - Date.parse(date);
+  return new Date(now + Math.max(lifetime, 0)).toISOString();
+}
+
+/**
+ * `Retry-After` in seconds, in either form (delta-seconds or HTTP-date).
+ * `raw` is the header as sent; `seconds` is null when absent or unparseable.
+ */
+function retryAfterSeconds(
+  headers: Headers,
+  now: number,
+): { raw: string | null; seconds: number | null } {
+  const raw = headers.get("Retry-After");
+  if (raw === null || raw.trim() === "") return { raw: null, seconds: null };
+  if (/^\s*\d+\s*$/.test(raw)) return { raw, seconds: Number(raw) };
+  const at = Date.parse(raw);
+  if (Number.isNaN(at)) return { raw, seconds: null };
+  return { raw, seconds: Math.max(0, Math.ceil((at - now) / 1000)) };
+}
+
 /** Pull ESI's `{"error": "..."}` message out of a body, else a short prefix. */
 function errorText(body: string): string {
   try {
@@ -320,18 +349,23 @@ export class EsiClient {
   buildUrl(path: string, query?: EsiRequestOptions["query"]): string {
     if (
       !path.startsWith("/") || path.startsWith("//") || path.includes("..") ||
-      /[?#\\\s]/.test(path)
+      /[?#\\\s]/.test(path) || /%(2e|2f|5c)/i.test(path)
     ) {
       throw new Error(
         `invalid ESI path ${
           JSON.stringify(path)
-        }: must start with "/" and hold no query, fragment, ".." or whitespace`,
+        }: must start with "/" and hold no query, fragment, "..", encoded "." "/" "\\" or whitespace`,
       );
     }
     const base = new URL(this.baseUrl);
-    const url = new URL(base.pathname.replace(/\/+$/, "") + path, base);
-    if (url.origin !== base.origin) {
-      throw new Error(`ESI path ${JSON.stringify(path)} leaves ${base.origin}`);
+    const basePath = base.pathname.replace(/\/+$/, "");
+    const url = new URL(basePath + path, base);
+    if (
+      url.origin !== base.origin || !url.pathname.startsWith(basePath + "/")
+    ) {
+      throw new Error(
+        `ESI path ${JSON.stringify(path)} leaves ${base.origin}${basePath}`,
+      );
     }
     for (const [key, value] of Object.entries(query ?? {})) {
       url.searchParams.set(
@@ -376,6 +410,14 @@ export class EsiClient {
       const next = await this.get<T[]>(path, {
         query: { ...options.query, page },
       });
+      if (
+        next.pages !== first.pages || next.lastModified !== first.lastModified
+      ) {
+        throw new Error(
+          `ESI ${path} changed while paging (page ${page}: X-Pages ${first.pages} -> ${next.pages}, ` +
+            `Last-Modified ${first.lastModified} -> ${next.lastModified}); run again for a consistent snapshot`,
+        );
+      }
       items.push(...asArray<T>(next.data, path));
       if (
         next.expiresAt && (!expiresAt || next.expiresAt < expiresAt)
@@ -467,7 +509,7 @@ export class EsiClient {
           data,
           url,
           etag: resp.headers.get("ETag"),
-          expiresAt: dateHeader(resp.headers, "Expires"),
+          expiresAt: expiresOf(resp.headers, this.#now()),
           lastModified: dateHeader(resp.headers, "Last-Modified"),
           pages: intHeader(resp.headers, "X-Pages"),
           compatibilityDate: resp.headers.get("X-Compatibility-Date"),
@@ -477,13 +519,13 @@ export class EsiClient {
       }
 
       const text = await resp.text();
-      const retryAfter = intHeader(resp.headers, "Retry-After");
+      const retryAfter = retryAfterSeconds(resp.headers, this.#now());
       this.#log("warning", "ESI {method} {path}: HTTP {status}: {error}", {
         method,
         path,
         status: resp.status,
         error: errorText(text),
-        retryAfter,
+        retryAfter: resp.headers.get("Retry-After"),
         errorLimitRemain: resp.headers.get("X-Esi-Error-Limit-Remain"),
         rateLimitGroup: resp.headers.get("X-Ratelimit-Group"),
         rateLimitRemaining: resp.headers.get("X-Ratelimit-Remaining"),
@@ -491,17 +533,23 @@ export class EsiClient {
 
       if (resp.status === 420 || resp.status === 429) {
         const pauseSeconds = Math.max(
-          retryAfter ?? 0,
+          retryAfter.seconds ?? 0,
+          intHeader(resp.headers, "X-Esi-Error-Limit-Reset") ?? 0,
           MIN_RATE_LIMIT_PAUSE_SECONDS,
         );
         this.#pause(
           this.#now() + pauseSeconds * 1000,
           `HTTP ${resp.status} from ${method} ${path} (Retry-After ${
-            retryAfter ?? "none"
+            retryAfter.raw ?? "none"
           })`,
         );
-        // One retry after waiting out the pause, if the caller allows the wait.
-        if (attempt === 0 && pauseSeconds * 1000 <= this.#maxWaitMs) continue;
+        // One retry after waiting out the pause, if the caller allows the wait
+        // and ESI's Retry-After (when sent) was understood.
+        const understood = retryAfter.raw === null ||
+          retryAfter.seconds !== null;
+        if (
+          attempt === 0 && understood && pauseSeconds * 1000 <= this.#maxWaitMs
+        ) continue;
         throw new EsiHoldError(this.#pausedUntil, this.#pauseReason);
       }
 
@@ -592,6 +640,8 @@ export interface BatchLookupResult<R> {
   results: R[];
   /** Ids ESI rejected on their own (each failed alone). */
   rejected: number[];
+  /** Ids not looked up because `maxFailedRequests` was reached. */
+  unprocessed: number[];
   /** Requests ESI rejected while isolating bad ids. */
   failedRequests: number;
 }
@@ -599,45 +649,56 @@ export interface BatchLookupResult<R> {
 /**
  * Look up ids in batches of `batchSize` for ESI's bulk POST routes, which fail
  * the whole batch when one id is bad. A rejected batch (`isBadInput`) is split
- * in halves until the bad ids are isolated. Each rejected request costs error
- * budget, so at most `maxFailedRequests` are allowed before giving up.
+ * in halves to isolate the bad ids; when the first half of a rejected batch
+ * succeeds, the second is known to be bad and is split without being sent.
+ * Each rejected request costs ESI error budget, so after `maxFailedRequests`
+ * the remaining ids are returned as `unprocessed` instead of being sent; the
+ * results gathered so far are kept.
  */
 export async function lookupInBatches<R>(
   ids: number[],
   batchSize: number,
   call: (batch: number[]) => Promise<R[]>,
   isBadInput: (err: unknown) => boolean,
-  maxFailedRequests = 20,
+  maxFailedRequests = 60,
 ): Promise<BatchLookupResult<R>> {
   const unique = [...new Set(ids)];
-  const stack: number[][] = [];
-  for (let i = 0; i < unique.length; i += batchSize) {
-    stack.push(unique.slice(i, i + batchSize));
-  }
-  stack.reverse(); // pop() takes batches in input order
   const results: R[] = [];
   const rejected: number[] = [];
+  const unprocessed: number[] = [];
   let failedRequests = 0;
-  while (stack.length > 0) {
-    const batch = stack.pop()!;
-    try {
-      results.push(...await call(batch));
-    } catch (err) {
-      if (!isBadInput(err)) throw err;
-      failedRequests++;
-      if (failedRequests > maxFailedRequests) {
-        throw new Error(
-          `gave up isolating invalid ids after ${maxFailedRequests} rejected requests (each costs ESI error budget); ` +
-            `${rejected.length} isolated so far: ${rejected.join(", ")}`,
-        );
-      }
-      if (batch.length === 1) {
-        rejected.push(batch[0]);
-      } else {
-        const mid = Math.ceil(batch.length / 2);
-        stack.push(batch.slice(mid), batch.slice(0, mid));
+
+  /** Look up `batch`; returns true if it held at least one bad id. */
+  async function isolate(batch: number[], knownBad: boolean): Promise<boolean> {
+    if (failedRequests >= maxFailedRequests) {
+      unprocessed.push(...batch);
+      return false;
+    }
+    if (!knownBad) {
+      try {
+        results.push(...await call(batch));
+        return false;
+      } catch (err) {
+        if (!isBadInput(err)) throw err;
+        failedRequests++;
       }
     }
+    if (batch.length === 1) {
+      rejected.push(batch[0]);
+      return true;
+    }
+    const mid = Math.ceil(batch.length / 2);
+    const leftBad = await isolate(batch.slice(0, mid), false);
+    // A rejected batch whose first half was clean has its bad id(s) on the right.
+    await isolate(
+      batch.slice(mid),
+      !leftBad && failedRequests < maxFailedRequests,
+    );
+    return true;
   }
-  return { results, rejected, failedRequests };
+
+  for (let i = 0; i < unique.length; i += batchSize) {
+    await isolate(unique.slice(i, i + batchSize), false);
+  }
+  return { results, rejected, unprocessed, failedRequests };
 }

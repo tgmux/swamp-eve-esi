@@ -62,7 +62,8 @@ members: ${{ data.latest("esi", "corporation-109299958").attributes.data.member_
 
 GET results are stored in an envelope: `url`, `fetchedAt`, `expiresAt`, `etag`,
 `compatibilityDate`, `tenant`, `language`, `source` and the response itself
-under `data`.
+under `data`. `route` takes an optional `label` (stored as `route-<label>`) to
+keep variants of the same trip apart.
 
 ## How it works
 
@@ -73,26 +74,40 @@ The behavior follows CCP's ESI guidelines
   `2026-11-19`, the newest when this version was written). It pins response
   shapes. The 2026-11-19 date removed the static `/universe/*` routes (types,
   systems, regions, ...); take those from the SDE.
-- **Caching.** A GET result is stored with ESI's `Expires` and `ETag`. Running a
-  method again before `Expires` reuses the stored copy without contacting ESI
-  (`source: stored`); after it, the request carries `If-None-Match` and a 304
-  keeps the stored data (`source: not-modified`). Killmails never change and are
-  never refetched.
+- **Caching.** A GET result is stored with ESI's `ETag` and its expiry, measured
+  on the local clock from ESI's `Expires` minus `Date` (so clock skew does not
+  matter). Running a method again before the expiry sends nothing and writes
+  nothing: the run reports no new data and `data.latest(...)` still returns the
+  stored copy. After it, the request carries `If-None-Match`, and a 304 stores
+  the same data with a new expiry (`source: not-modified`). Killmails never
+  change and are never refetched. `request` caches single-page GETs the same
+  way; `allPages` fetches and POSTs are not cached.
+- **Retention.** Each result keeps its last 10 versions; `system-kills` and
+  `system-jumps` keep 336 (two weeks of hourly snapshots, which ESI does not
+  keep) and `sov-systems` / `sov-campaigns` keep 48.
 - **Spacing and limits.** Requests are at least `minIntervalMs` apart (default
   100, floor 50). ESI's error limit (100 error responses per minute per IP, then
   HTTP 420 on every route) is shared with everything behind your IP, so the
   behavior pauses when `X-Esi-Error-Limit-Remain` reaches `errorLimitFloor`
-  (default 50). HTTP 420 and 429 pause for at least 60 s, or `Retry-After` if
-  longer. 5xx responses are retried twice with backoff.
-- **Holds.** A pause longer than `maxWaitSeconds` (default 120) fails the run
-  and records an `esi-hold` resource. Every `eve-esi` behavior in the repository
-  sends nothing until that hold has passed.
+  (default 50) until the window resets. HTTP 420 and 429 pause for at least 60
+  s, or longer if `Retry-After` (seconds or HTTP date) or the error window says
+  so, and are retried once only if that pause fits in `maxWaitSeconds`. 5xx
+  responses are retried twice with backoff.
+- **Holds.** A pause still in force when a run ends, however it ends (success,
+  error, abort), is recorded as an `esi-hold` resource. Runs of any `eve-esi`
+  behavior in the repository read holds when they start and send nothing until
+  the hold has passed (waiting it out if it ends within `maxWaitSeconds`). Holds
+  are not seen by runs already in progress, and each behavior keeps its own
+  request spacing, so avoid running several `eve-esi` behaviors in parallel.
 - **Bulk lookups.** ESI fails a whole names or affiliation batch when one id is
-  invalid. The behavior splits a rejected batch in halves until the bad ids are
-  isolated (listed as `unresolved` / `rejected`), and gives up after 20 rejected
-  requests to protect the error budget.
+  invalid. The behavior recognizes that answer by status and message, and splits
+  the batch in halves to isolate the bad ids (listed as `unresolved` /
+  `rejected`); when the first half of a rejected batch succeeds, the second is
+  split without being sent. After 60 rejected requests it stops, keeps what it
+  has, and lists the rest as `unprocessed`.
 - **Partial results.** A method that makes several requests stores nothing
-  unless all of them succeed.
+  unless all of them succeed. A `request` that pages refuses to mix pages from
+  two ESI snapshots.
 
 Global arguments: `userAgent` (required), `compatibilityDate`, `baseUrl`,
 `tenant` (`tranquility` or `singularity`), `language`, `minIntervalMs`,

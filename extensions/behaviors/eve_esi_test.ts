@@ -89,9 +89,14 @@ Deno.test("a stored copy before Expires is reused without a request", async () =
       },
     },
   });
-  await behavior.methods.status.execute({ _fetch: esi.fetch }, context);
+  const result = await behavior.methods.status.execute(
+    { _fetch: esi.fetch },
+    context,
+  );
   assertEquals(esi.seen.length, 0);
-  assertEquals(getWrittenResources()[0].data.source, "stored");
+  // Reuse writes no new version, so it never pushes older ones out of retention.
+  assertEquals(getWrittenResources().length, 0);
+  assertEquals(result.dataHandles.length, 0);
 });
 
 Deno.test("an expired copy is revalidated with If-None-Match", async () => {
@@ -206,7 +211,7 @@ Deno.test("a stored killmail is never refetched", async () => {
     context,
   );
   assertEquals(esi.seen.length, 0);
-  assertEquals(getWrittenResources()[0].name, "killmail-1");
+  assertEquals(getWrittenResources().length, 0);
 });
 
 Deno.test("resolveNames isolates ids ESI rejects", async () => {
@@ -474,4 +479,229 @@ Deno.test("route fails on a response without a route array", async () => {
     "no route array",
   );
   assertEquals(getWrittenResources().length, 0);
+});
+
+// --- Regression tests from the independent review (2026-12-11) ---
+
+const lowBudget = {
+  "X-Esi-Error-Limit-Remain": "3",
+  "X-Esi-Error-Limit-Reset": "50",
+};
+
+Deno.test("a 4xx that leaves the error budget low records a hold", async () => {
+  const esi = fakeEsi(() =>
+    json({ error: "Character not found" }, 404, lowBudget)
+  );
+  const first = createModelTestContext({ globalArgs });
+  await assertRejects(
+    () =>
+      behavior.methods.character.execute({
+        characterId: 1,
+        history: false,
+        _fetch: esi.fetch,
+      }, first.context),
+    Error,
+    "Character not found",
+  );
+  const holds = first.getWrittenResources().filter((w) =>
+    w.name === "esi-hold"
+  );
+  assertEquals(holds.length, 1);
+  assert((holds[0].data.reason as string).includes("error budget low"));
+});
+
+Deno.test("a successful run that leaves the error budget low records a hold", async () => {
+  const esi = fakeEsi(() =>
+    json(status, 200, { ...lowBudget, "Expires": inAnHour() })
+  );
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+  });
+  await behavior.methods.status.execute({ _fetch: esi.fetch }, context);
+  assertEquals(getWrittenResources().map((w) => w.name).sort(), [
+    "esi-hold",
+    "status",
+  ]);
+});
+
+Deno.test("an abort while waiting out a 420 still records the hold", async () => {
+  const esi = fakeEsi(() => json({ error: "error limited" }, 420));
+  const controller = new AbortController();
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+    signal: controller.signal,
+  });
+  setTimeout(() => controller.abort(), 50);
+  await assertRejects(() =>
+    behavior.methods.status.execute({ _fetch: esi.fetch }, context)
+  );
+  assertEquals(esi.seen.length, 1);
+  const hold = getWrittenResources().find((w) => w.name === "esi-hold");
+  assert(hold, "hold recorded");
+  assert(Date.parse(hold.data.until as string) > Date.now() + 50_000);
+});
+
+Deno.test("affiliations keeps every good result when two ids in a batch are bad", async () => {
+  const bad = new Set([90000013, 90000777]);
+  const handler = (req: Seen) => {
+    const ids: number[] = JSON.parse(req.body!);
+    if (ids.some((id) => bad.has(id))) {
+      return json({ error: "Invalid character ID" }, 400);
+    }
+    return json(
+      ids.map((character_id) => ({ character_id, corporation_id: 98000001 })),
+    );
+  };
+  const esi = fakeEsi(...Array(40).fill(handler));
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+  });
+  const ids = [...Array(1000).keys()].map((i) => 90000001 + i);
+  await behavior.methods.affiliations.execute({
+    characterIds: ids,
+    label: "latest",
+    _fetch: esi.fetch,
+  }, context);
+  const data = getWrittenResources()[0].data;
+  assertEquals((data.rejected as number[]).sort(), [90000013, 90000777]);
+  assertEquals((data.affiliations as unknown[]).length, 998);
+  assertEquals(data.unprocessed, []);
+});
+
+Deno.test("a 404 that is not ESI's invalid-id answer is not bisected", async () => {
+  const esi = fakeEsi(() => json({ error: "Not found" }, 404));
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+  });
+  await assertRejects(
+    () =>
+      behavior.methods.resolveNames.execute({
+        ids: [1, 2, 3, 4],
+        label: "latest",
+        _fetch: esi.fetch,
+      }, context),
+    Error,
+    "Not found",
+  );
+  assertEquals(esi.seen.length, 1);
+  assertEquals(getWrittenResources().length, 0);
+});
+
+const requestArgs = {
+  method: "GET" as const,
+  path: "/incursions",
+  query: {},
+  allPages: false,
+  maxPages: 50,
+  label: "incursions",
+};
+
+Deno.test("request GET honours the stored copy and revalidates once expired", async () => {
+  const esi = fakeEsi(() =>
+    json([{ state: "established" }], 200, {
+      "ETag": '"i1"',
+      "Expires": inAnHour(),
+    })
+  );
+  const first = createModelTestContext({ globalArgs });
+  await behavior.methods.request.execute(
+    { ...requestArgs, _fetch: esi.fetch },
+    first.context,
+  );
+  const stored = first.getWrittenResources()[0].data;
+  assertEquals(stored.source, "esi");
+
+  const fresh = fakeEsi();
+  const second = createModelTestContext({
+    globalArgs,
+    storedResources: { "request-incursions": stored },
+  });
+  const result = await behavior.methods.request.execute({
+    ...requestArgs,
+    _fetch: fresh.fetch,
+  }, second.context);
+  assertEquals(fresh.seen.length, 0);
+  assertEquals(result.dataHandles.length, 0);
+
+  const expired = {
+    ...stored,
+    expiresAt: new Date(Date.now() - 1000).toISOString(),
+  };
+  const revalidate = fakeEsi(() =>
+    new Response(null, { status: 304, headers: { "Expires": inAnHour() } })
+  );
+  const third = createModelTestContext({
+    globalArgs,
+    storedResources: { "request-incursions": expired },
+  });
+  await behavior.methods.request.execute({
+    ...requestArgs,
+    _fetch: revalidate.fetch,
+  }, third.context);
+  assertEquals(revalidate.seen[0].headers.get("If-None-Match"), '"i1"');
+  const written = third.getWrittenResources()[0].data;
+  assertEquals(written.source, "not-modified");
+  assertEquals(written.data, [{ state: "established" }]);
+});
+
+Deno.test("request refuses POST without a body and allPages with a body", async () => {
+  const { context } = createModelTestContext({ globalArgs });
+  await assertRejects(
+    () =>
+      behavior.methods.request.execute({
+        ...requestArgs,
+        method: "POST",
+        _fetch: fakeEsi().fetch,
+      }, context),
+    Error,
+    "needs a body",
+  );
+  await assertRejects(
+    () =>
+      behavior.methods.request.execute({
+        ...requestArgs,
+        allPages: true,
+        body: [1],
+        _fetch: fakeEsi().fetch,
+      }, context),
+    Error,
+    "only sent with method POST",
+  );
+});
+
+Deno.test("an explicit page query is not reported as truncated", async () => {
+  const esi = fakeEsi(() => json([3], 200, { "X-Pages": "3" }));
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+  });
+  await behavior.methods.request.execute(
+    {
+      ...requestArgs,
+      path: "/alliances",
+      query: { page: 3 },
+      _fetch: esi.fetch,
+    },
+    context,
+  );
+  assertEquals(getWrittenResources()[0].data.truncated, false);
+});
+
+Deno.test("route variants can be kept apart with a label", async () => {
+  const esi = fakeEsi(() => json({ route: [30000142, 30002187] }));
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+  });
+  await behavior.methods.route.execute(
+    {
+      origin: 30000142,
+      destination: 30002187,
+      preference: "Safer",
+      avoidSystems: [],
+      connections: [],
+      label: "jita-amarr-safe",
+      _fetch: esi.fetch,
+    },
+    context,
+  );
+  assertEquals(getWrittenResources()[0].name, "route-jita-amarr-safe");
 });

@@ -27,8 +27,17 @@ What it needs:
 - Per-route scopes checked before calling, so a missing scope fails without
   spending ESI error budget.
 
+## Known limits (from the 2026-12-11 independent review)
+
+- Holds are read only when a run starts, and request spacing is per run:
+  `eve-esi` behaviors running in parallel do not coordinate.
+- If the cross-behavior hold query fails, a run logs a warning and goes on with
+  its own hold only.
+- `storeAll` writes results one by one: a storage failure part-way through can
+  leave some of a method's results stored.
+
 ## Other ideas
 
-- `request` with `If-None-Match` caching for paginated routes.
+- Caching for `request` with `allPages`.
 - A report that summarizes stored killmails or sovereignty changes.
 - Warn when ESI lists a compatibility date newer than the configured one.

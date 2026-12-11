@@ -26,7 +26,6 @@ import {
   ESI_LANGUAGES,
   EsiClient,
   EsiError,
-  EsiHoldError,
   type EsiLogLevel,
   lookupInBatches,
   MIN_INTERVAL_FLOOR_MS,
@@ -182,6 +181,9 @@ const NamesResult = z.object({
     category: z.string(),
   })),
   unresolved: z.array(z.number()).describe("Ids ESI could not resolve"),
+  unprocessed: z.array(z.number()).describe(
+    "Ids not looked up: the run stopped isolating invalid ids to protect ESI's error budget",
+  ),
   fetchedAt: z.string(),
 });
 
@@ -217,6 +219,9 @@ const AffiliationsResult = z.object({
   requested: z.number(),
   affiliations: z.array(Affiliation),
   rejected: z.array(z.number()).describe("Ids ESI rejected as invalid"),
+  unprocessed: z.array(z.number()).describe(
+    "Ids not looked up: the run stopped isolating invalid ids to protect ESI's error budget",
+  ),
   fetchedAt: z.string(),
 });
 
@@ -272,14 +277,25 @@ const RequestResult = z.object({
   path: z.string(),
   query: z.record(z.string(), z.unknown()),
   url: z.string(),
+  allPages: z.boolean(),
   status: z.number(),
   pages: z.number().nullable(),
   fetchedPages: z.number(),
-  truncated: z.boolean(),
+  truncated: z.boolean().describe(
+    "True when ESI had more pages than were stored",
+  ),
   expiresAt: z.string().nullable(),
+  etag: z.string().nullable(),
+  compatibilityDate: z.string(),
+  tenant: z.string(),
+  language: z.string(),
+  source: z.enum(["esi", "not-modified"]),
   fetchedAt: z.string(),
   data: z.unknown(),
 });
+
+/** Stored form of a `request` result. */
+type RequestRecord = z.infer<typeof RequestResult>;
 
 const Hold = z.object({
   until: z.string().describe("Requests resume after this (ISO-8601)"),
@@ -386,6 +402,9 @@ const RouteArgs = z.object({
     .default([]).describe(
       "Extra one-way connections, e.g. jump bridges",
     ),
+  label: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,62}$/).optional().describe(
+    "Store as route-<label> instead of route-<origin>-<destination>, to keep variants apart",
+  ),
 });
 
 const RequestArgs = z.object({
@@ -522,31 +541,44 @@ async function withClient<T extends MethodResult>(
       date: g.compatibilityDate,
     },
   );
-  try {
-    const result = await fn(client);
-    context.logger.info(
-      "ESI {method}: stored {count} result(s) with {requests} request(s)",
-      {
-        method,
-        count: result.dataHandles.length,
-        requests: client.requestCount,
-      },
-    );
-    return result;
-  } catch (err) {
-    if (err instanceof EsiHoldError && err.until > (hold?.until ?? 0)) {
+  // Persist a pause still in force when the run ends, however it ends
+  // (success, ESI error, give-up, abort), so the next run does not send into it.
+  const recordPause = async () => {
+    const until = client.pausedUntil;
+    if (until <= Date.now() || until <= (hold?.until ?? 0)) return;
+    try {
       await context.writeResource("hold", HOLD_INSTANCE, {
-        until: new Date(err.until).toISOString(),
-        reason: err.reason,
+        until: new Date(until).toISOString(),
+        reason: client.pauseReason,
         recordedAt: new Date().toISOString(),
       });
       context.logger.warning(
         "ESI asked us to back off until {until}; recorded as {instance} so later runs wait",
-        { until: new Date(err.until).toISOString(), instance: HOLD_INSTANCE },
+        { until: new Date(until).toISOString(), instance: HOLD_INSTANCE },
       );
+    } catch (err) {
+      context.logger.warning("could not record ESI back-off: {error}", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
+  };
+  let result: T;
+  try {
+    result = await fn(client);
+  } catch (err) {
+    await recordPause();
     throw err;
   }
+  await recordPause();
+  context.logger.info(
+    "ESI {method}: stored {count} result(s) with {requests} request(s)",
+    {
+      method,
+      count: result.dataHandles.length,
+      requests: client.requestCount,
+    },
+  );
+  return result;
 }
 
 /** A fetched (or reused) GET result, ready to store. */
@@ -576,7 +608,8 @@ async function cachedGet<T>(
     : null;
   const usable = stored !== null && stored.url === url &&
     stored.compatibilityDate === client.compatibilityDate &&
-    stored.tenant === g.tenant && stored.language === g.language &&
+    stored.tenant === g.tenant &&
+    (options.immutable || stored.language === g.language) &&
     stored.data !== undefined;
   let env: Envelope<T>;
   if (
@@ -631,13 +664,18 @@ async function cachedGet<T>(
   return { spec, instance, envelope: env };
 }
 
-/** Store fetched results, after every request of the method has succeeded. */
+/**
+ * Store fetched results, after every request of the method has succeeded. A
+ * stored copy reused before its `Expires` is not written again, so reuse never
+ * pushes older versions out of the retention window.
+ */
 async function storeAll(
   context: MethodContext,
   fetched: Array<Fetched<unknown>>,
 ): Promise<MethodResult> {
   const dataHandles: DataHandle[] = [];
   for (const f of fetched) {
+    if (f.envelope.source === "stored") continue;
     dataHandles.push(
       await context.writeResource(
         f.spec,
@@ -649,13 +687,31 @@ async function storeAll(
   return { dataHandles };
 }
 
-/** True for the 400/404 ESI's bulk routes answer when an id in the batch is invalid. */
-function isBadBatch(err: unknown): boolean {
-  return err instanceof EsiError && (err.status === 400 || err.status === 404);
+/**
+ * Recognize ESI's "an id in this batch is invalid" answer for a bulk route by
+ * status and message (checked 2026-12-11), so other 400/404s (a wrong base
+ * URL, a rejected header) fail at once instead of being bisected.
+ */
+function badBatch(status: number, message: RegExp): (err: unknown) => boolean {
+  return (err) =>
+    err instanceof EsiError && err.status === status &&
+    message.test(err.message);
 }
 
-/** Resource lifetime and retention shared by every spec. */
-const keep = { lifetime: "infinite" as const, garbageCollection: 5 };
+/** `POST /universe/names`: 404 "Ensure all IDs are valid before resolving." */
+const isBadNamesBatch = badBatch(404, /ensure all ids are valid/i);
+
+/** `POST /characters/affiliation`: 400 "Invalid character ID". */
+const isBadAffiliationBatch = badBatch(400, /invalid character id/i);
+
+/** Resource lifetime and retention: the last 10 versions of each result. */
+const keep = { lifetime: "infinite" as const, garbageCollection: 10 };
+
+/** Retention for hourly snapshots that ESI does not keep (two weeks of hours). */
+const keepHourly = { lifetime: "infinite" as const, garbageCollection: 336 };
+
+/** Retention for sovereignty snapshots (cached 5 min by ESI). */
+const keepSov = { lifetime: "infinite" as const, garbageCollection: 48 };
 
 // ---------------------------------------------------------------------------
 // Behavior
@@ -730,24 +786,24 @@ export const behavior = {
       description:
         "Sovereignty claim of every system (GET /sovereignty/systems)",
       schema: envelope(SovereigntySystems),
-      ...keep,
+      ...keepSov,
     },
     sovereigntyCampaigns: {
       description: "Active sovereignty campaigns (GET /sovereignty/campaigns)",
       schema: envelope(SovereigntyCampaigns),
-      ...keep,
+      ...keepSov,
     },
     systemKills: {
       description:
         "NPC, ship and pod kills per system in the last hour (GET /universe/system_kills)",
       schema: envelope(SystemKills),
-      ...keep,
+      ...keepHourly,
     },
     systemJumps: {
       description:
         "Jumps per system in the last hour (GET /universe/system_jumps)",
       schema: envelope(SystemJumps),
-      ...keep,
+      ...keepHourly,
     },
     marketHistory: {
       description:
@@ -944,9 +1000,18 @@ export const behavior = {
             async (batch) =>
               (await client.post<Named[]>("/universe/names", batch)).data ??
                 [],
-            isBadBatch,
+            isBadNamesBatch,
           );
           const unique = new Set(args.ids);
+          if (result.unprocessed.length > 0) {
+            context.logger.warning(
+              "stopped isolating invalid ids after {failed} rejected requests; {count} ids not looked up (listed as unprocessed)",
+              {
+                failed: result.failedRequests,
+                count: result.unprocessed.length,
+              },
+            );
+          }
           const handle = await context.writeResource(
             "names",
             `names-${args.label ?? "latest"}`,
@@ -954,6 +1019,7 @@ export const behavior = {
               requested: unique.size,
               resolved: result.results,
               unresolved: result.rejected,
+              unprocessed: result.unprocessed,
               fetchedAt: new Date().toISOString(),
             },
           );
@@ -1046,8 +1112,17 @@ export const behavior = {
             async (batch) =>
               (await client.post<Aff[]>("/characters/affiliation", batch))
                 .data ?? [],
-            isBadBatch,
+            isBadAffiliationBatch,
           );
+          if (result.unprocessed.length > 0) {
+            context.logger.warning(
+              "stopped isolating invalid ids after {failed} rejected requests; {count} ids not looked up (listed as unprocessed)",
+              {
+                failed: result.failedRequests,
+                count: result.unprocessed.length,
+              },
+            );
+          }
           const handle = await context.writeResource(
             "affiliations",
             `affiliations-${args.label ?? "latest"}`,
@@ -1055,6 +1130,7 @@ export const behavior = {
               requested: new Set(args.characterIds).size,
               affiliations: result.results,
               rejected: result.rejected,
+              unprocessed: result.unprocessed,
               fetchedAt: new Date().toISOString(),
             },
           );
@@ -1148,7 +1224,7 @@ export const behavior = {
 
     route: {
       description:
-        "Plan a stargate route between two systems, optionally avoiding systems or adding jump bridges (stored as route-<origin>-<destination>)",
+        "Plan a stargate route between two systems, optionally avoiding systems or adding jump bridges (stored as route-<origin>-<destination>, or route-<label>)",
       kind: "read" as const,
       arguments: RouteArgs,
       execute: (
@@ -1183,7 +1259,9 @@ export const behavior = {
           }
           const handle = await context.writeResource(
             "route",
-            `route-${args.origin}-${args.destination}`,
+            args.label
+              ? `route-${args.label}`
+              : `route-${args.origin}-${args.destination}`,
             {
               origin: args.origin,
               destination: args.destination,
@@ -1205,7 +1283,7 @@ export const behavior = {
 
     request: {
       description:
-        "Call any public ESI route not covered by another method, with the same etiquette (stored as request-<label>)",
+        "Call any public ESI route not covered by another method, with the same etiquette and caching for single-page GETs (stored as request-<label>)",
       kind: "read" as const,
       arguments: RequestArgs,
       execute: (
@@ -1213,10 +1291,31 @@ export const behavior = {
         context: MethodContext,
       ): Promise<MethodResult> =>
         withClient(context, args, async (client) => {
+          const g = context.globalArgs;
           const method = args.method ?? "GET";
           const query = args.query ?? {};
+          const instance = `request-${args.label ?? "latest"}`;
+          if (method === "GET" && args.body !== undefined) {
+            throw new Error("body is only sent with method POST");
+          }
+          if (method === "POST" && args.body === undefined) {
+            throw new Error("method POST needs a body");
+          }
+          if (method === "POST" && args.allPages) {
+            throw new Error("allPages applies to method GET only");
+          }
+          const url = client.buildUrl(args.path, query);
+          const common = {
+            method,
+            path: args.path,
+            query,
+            url,
+            compatibilityDate: client.compatibilityDate,
+            tenant: g.tenant,
+            language: g.language,
+          };
           const fetchedAt = new Date().toISOString();
-          let record: z.infer<typeof RequestResult>;
+          let record: RequestRecord;
           if (method === "GET" && args.allPages) {
             const paged = await client.getAllPages<unknown>(args.path, {
               query,
@@ -1229,50 +1328,92 @@ export const behavior = {
               );
             }
             record = {
-              method,
-              path: args.path,
-              query,
-              url: client.buildUrl(args.path, query),
+              ...common,
+              allPages: true,
               status: 200,
               pages: paged.pages,
               fetchedPages: paged.fetchedPages,
               truncated: paged.truncated,
               expiresAt: paged.expiresAt,
+              etag: null,
+              source: "esi",
               fetchedAt,
               data: paged.items,
             };
-          } else {
-            if (method === "GET" && args.body !== undefined) {
-              throw new Error("body is only sent with method POST");
+          } else if (method === "GET") {
+            // Single GETs honour ESI's cache like the other methods.
+            const stored = context.readResource
+              ? await context.readResource(instance) as RequestRecord | null
+              : null;
+            const usable = stored !== null && stored.method === "GET" &&
+              !stored.allPages && stored.url === url &&
+              stored.compatibilityDate === client.compatibilityDate &&
+              stored.tenant === g.tenant && stored.language === g.language;
+            if (
+              usable && stored.expiresAt !== null &&
+              Date.parse(stored.expiresAt) > Date.now()
+            ) {
+              context.logger.info(
+                "{instance}: stored copy fresh until {expiresAt}; not refetched",
+                { instance, expiresAt: stored.expiresAt },
+              );
+              return { dataHandles: [] };
             }
-            const resp = method === "GET"
-              ? await client.get<unknown>(args.path, { query })
-              : await client.post<unknown>(args.path, args.body ?? null, {
-                query,
-              });
-            record = {
-              method,
-              path: args.path,
+            const resp = await client.get<unknown>(args.path, {
               query,
-              url: resp.url,
+              etag: usable ? stored.etag : null,
+            });
+            if (resp.status === 304 && usable) {
+              record = {
+                ...stored,
+                fetchedAt,
+                expiresAt: resp.expiresAt,
+                etag: resp.etag ?? stored.etag,
+                source: "not-modified",
+              };
+            } else {
+              const paged = query.page === undefined && (resp.pages ?? 1) > 1;
+              if (paged) {
+                context.logger.warning(
+                  "route has {pages} pages; only page 1 stored (set allPages)",
+                  { pages: resp.pages },
+                );
+              }
+              record = {
+                ...common,
+                allPages: false,
+                status: resp.status,
+                pages: resp.pages,
+                fetchedPages: 1,
+                truncated: paged,
+                expiresAt: resp.expiresAt,
+                etag: resp.etag,
+                source: "esi",
+                fetchedAt,
+                data: resp.data ?? null,
+              };
+            }
+          } else {
+            const resp = await client.post<unknown>(args.path, args.body, {
+              query,
+            });
+            record = {
+              ...common,
+              allPages: false,
               status: resp.status,
               pages: resp.pages,
               fetchedPages: 1,
-              truncated: (resp.pages ?? 1) > 1,
+              truncated: false,
               expiresAt: resp.expiresAt,
+              etag: null,
+              source: "esi",
               fetchedAt,
               data: resp.data ?? null,
             };
-            if (record.truncated) {
-              context.logger.warning(
-                "route has {pages} pages; only page 1 stored (set allPages)",
-                { pages: resp.pages },
-              );
-            }
           }
           const handle = await context.writeResource(
             "response",
-            `request-${args.label ?? "latest"}`,
+            instance,
             record,
           );
           return { dataHandles: [handle] };

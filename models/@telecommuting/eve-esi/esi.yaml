@@ -1,0 +1,16 @@
+type: '@telecommuting/eve-esi'
+typeVersion: 2026.12.11.1
+id: 12323bd7-4830-4b9b-b2c7-5090650b701d
+name: esi
+version: 1
+tags: {}
+globalArguments:
+  userAgent: 'swamp-eve-esi/2026.12.11.1 (+https://github.com/tgmux)'
+  compatibilityDate: '2026-11-19'
+  baseUrl: 'https://esi.evetech.net'
+  tenant: tranquility
+  language: en
+  minIntervalMs: 100
+  errorLimitFloor: 50
+  maxWaitSeconds: 120
+methods: {}

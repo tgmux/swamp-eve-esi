@@ -1,0 +1,16 @@
+manifestVersion: 1
+name: "@telecommuting/eve-esi"
+version: "2026.12.11.1"
+license: MIT
+description: "Read public EVE Online data from CCP's ESI API (characters, corporations, alliances, killmails, sovereignty, system activity, market history, routes, id/name lookups) into swamp data, following ESI's rate-limit, error-limit and caching etiquette."
+repository: https://github.com/tgmux/swamp-eve-esi
+labels:
+  - eve-online
+  - esi
+  - gaming
+  - api
+behaviors:
+  - eve_esi.ts
+additionalFiles:
+  - README.md
+  - LICENSE

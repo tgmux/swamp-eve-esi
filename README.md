@@ -6,10 +6,11 @@ stores it as versioned swamp data, so workflows and CEL expressions can use it:
 character, corporation and alliance details with their histories, bulk id ↔ name
 lookups, character affiliations, killmails, sovereignty, per-system kills and
 jumps, regional market history, and route planning. A generic `request` method
-reaches any other public route.
+reaches any other route.
 
-No login is needed. Authenticated (EVE SSO) routes are not supported yet; see
-`TODO.md` in the source repository.
+Public routes need no login. Authenticated routes (notifications, corporation
+structures, assets, ...) need an EVE SSO login per character; see
+[Authenticated routes](#authenticated-routes-eve-sso).
 
 ## Installation
 
@@ -111,7 +112,65 @@ The behavior follows CCP's ESI guidelines
 
 Global arguments: `userAgent` (required), `compatibilityDate`, `baseUrl`,
 `tenant` (`tranquility` or `singularity`), `language`, `minIntervalMs`,
-`errorLimitFloor`, `maxWaitSeconds`.
+`errorLimitFloor`, `maxWaitSeconds`, and for SSO `clientId`, `clientSecret`,
+`callbackUrl`, `ssoMetadataUrl`.
+
+## Authenticated routes (EVE SSO)
+
+1. **Register an application** at https://developers.eveonline.com/ with the
+   scopes you need and a callback URL. Nothing has to listen on the callback
+   URL: after login you copy the address the browser lands on. A localhost URL
+   such as `http://localhost:8080/callback` works.
+2. **Configure the behavior.** Put the client id in `clientId` and the callback
+   URL in `callbackUrl`. The secret is optional: without it the behavior logs in
+   as a public client with PKCE only; with it, keep it in a vault:
+
+   ```sh
+   swamp vault put default EVE_SSO_SECRET
+   swamp behavior edit esi   # clientSecret: ${{ vault.get(default, EVE_SSO_SECRET) }}
+   ```
+3. **Log a character in.** `ssoLogin` stores a random state and a PKCE verifier
+   and logs the URL to open:
+
+   ```sh
+   swamp behavior run esi ssoLogin --input-file scopes.json
+   # {"scopes": ["esi-characters.read_notifications.v1", "esi-corporations.read_structures.v1"]}
+   ```
+
+   Open the URL, log in, pick the character and accept. The browser then lands
+   on the callback URL; copy the whole address into `ssoComplete` within 15
+   minutes:
+
+   ```sh
+   swamp behavior run esi ssoComplete --input 'redirectUrl=http://localhost:8080/callback?code=...&state=...'
+   ```
+
+   It checks the state, exchanges the code, verifies the access token (signature
+   against the SSO's published keys, issuer, audience, expiry) and stores the
+   tokens as `sso-<characterId>`. The refresh and access tokens are sensitive
+   fields, so swamp keeps them in the vault, not in the data.
+4. **Call routes as the character** with `request` and `characterId`. List the
+   route's scopes in `scopes` so a missing scope fails before anything is sent
+   (a refused request costs ESI error budget):
+
+   ```sh
+   swamp behavior run esi request --input path=/characters/2112000001/notifications \
+     --input characterId=2112000001 --input-file notification-scopes.json --input label=notifications
+   ```
+
+   The access token (about 20 minutes) is reused while it has more than a minute
+   left, then refreshed. The SSO may hand back a new refresh token with each
+   refresh; it is stored before the access token is used, so a failure later in
+   the run cannot lose it. Swamp runs one method of a behavior at a time, so two
+   runs never refresh the same token at once. Responses are cached per character
+   like public ones: a copy stored for another character (or without one) is
+   never reused.
+5. **Log out** with `ssoRevoke --input characterId=...`: it revokes the refresh
+   token at the SSO and deletes `sso-<characterId>`.
+
+Corporation routes also need an in-game role on the character (for example
+Station_Manager for `/corporations/{id}/structures`, Director for starbases and
+customs offices); ESI answers 403 without it.
 
 ## License
 

@@ -15,7 +15,11 @@
  * `If-None-Match`. A pause ESI imposes that outlasts `maxWaitSeconds` is
  * recorded as an `esi-hold` resource and honoured by later runs.
  *
- * Authenticated (EVE SSO) routes are not supported yet.
+ * Authenticated routes use EVE SSO: `ssoLogin` and `ssoComplete` log a
+ * character in once (authorization code with PKCE), and its refresh token is
+ * kept as a sensitive field in the vault. `request` with `characterId` then
+ * calls an authenticated route as that character, refreshing the access token
+ * when needed and storing the rotated refresh token before using it.
  *
  * @module
  */
@@ -30,6 +34,13 @@ import {
   lookupInBatches,
   MIN_INTERVAL_FLOOR_MS,
 } from "./_lib/esi_client.ts";
+import {
+  DEFAULT_SSO_METADATA_URL,
+  newPkce,
+  randomToken,
+  SsoClient,
+  SsoError,
+} from "./_lib/sso.ts";
 
 // ---------------------------------------------------------------------------
 // Global arguments
@@ -62,6 +73,21 @@ export const GlobalArgsSchema = z.object({
   ),
   maxWaitSeconds: z.number().int().min(0).max(900).default(120).describe(
     "Longest pause ESI imposes that a run waits out; a longer one fails the run and records an esi-hold.",
+  ),
+  clientId: z.string().trim().min(1).optional().describe(
+    "EVE SSO application client id (developers.eveonline.com). Needed only for the sso* methods and authenticated requests.",
+  ),
+  clientSecret: z.string().trim().min(1).optional().meta({ sensitive: true })
+    .describe(
+      "EVE SSO application secret, e.g. ${{ vault.get(<vault>, EVE_SSO_SECRET) }}. Omit to log in as a public client with PKCE only.",
+    ),
+  callbackUrl: z.url().optional().describe(
+    "Callback URL registered with the SSO application. The browser is sent there after login; nothing needs to listen on it: copy the URL from the address bar into ssoComplete.",
+  ),
+  ssoMetadataUrl: z.url({ protocol: /^https$/ }).default(
+    DEFAULT_SSO_METADATA_URL,
+  ).describe(
+    "EVE SSO metadata document (/.well-known/oauth-authorization-server); endpoints are read from it.",
   ),
 });
 
@@ -274,6 +300,9 @@ const RouteResult = z.object({
 
 const RequestResult = z.object({
   method: z.enum(["GET", "POST"]),
+  characterId: z.number().nullable().optional().describe(
+    "Character whose SSO token authenticated the request; null for public routes",
+  ),
   path: z.string(),
   query: z.record(z.string(), z.unknown()),
   url: z.string(),
@@ -302,6 +331,42 @@ const Hold = z.object({
   reason: z.string(),
   recordedAt: z.string(),
 });
+
+const Scope = z.string().regex(/^[a-z0-9_.-]+\.v\d+$/).describe(
+  "An ESI scope, e.g. esi-characters.read_notifications.v1",
+);
+
+const SsoLogin = z.object({
+  state: z.string().describe("Random value the SSO hands back with the code"),
+  codeVerifier: z.string().meta({ sensitive: true }).describe(
+    "PKCE verifier for this login",
+  ),
+  clientId: z.string(),
+  callbackUrl: z.string(),
+  scopes: z.array(z.string()),
+  authorizeUrl: z.string().describe("Open this in a browser to log in"),
+  createdAt: z.string(),
+  expiresAt: z.string().describe("Complete the login before this"),
+});
+
+type SsoLoginRecord = z.infer<typeof SsoLogin>;
+
+const SsoToken = z.object({
+  characterId: z.number(),
+  characterName: z.string(),
+  owner: z.string().nullable().describe(
+    "Owner hash: changes when the character moves to another account",
+  ),
+  clientId: z.string(),
+  scopes: z.array(z.string()).describe("Scopes granted"),
+  refreshToken: z.string().meta({ sensitive: true }),
+  accessToken: z.string().meta({ sensitive: true }),
+  accessValidUntil: z.string(),
+  loggedInAt: z.string(),
+  refreshedAt: z.string(),
+});
+
+type SsoTokenRecord = z.infer<typeof SsoToken>;
 
 /** Stored form of a GET result. */
 type Envelope<T> = {
@@ -421,7 +486,31 @@ const RequestArgs = z.object({
     "Follow X-Pages and concatenate every page (array routes only)",
   ),
   maxPages: z.number().int().min(1).max(500).default(50),
+  characterId: EntityId.optional().describe(
+    "Call the route as this character, with the SSO token ssoComplete stored for it",
+  ),
+  scopes: z.array(Scope).max(50).optional().describe(
+    "Scopes the route needs; checked against the token before sending, so a missing scope costs no ESI error budget",
+  ),
   label: Label,
+});
+
+const SsoLoginArgs = z.object({
+  scopes: z.array(Scope).min(1).max(100).describe(
+    "Scopes to request; the SSO application must have them enabled",
+  ),
+});
+
+const SsoCompleteArgs = z.object({
+  redirectUrl: z.string().min(1).max(4096).describe(
+    "The full URL the browser landed on after login (it carries code and state)",
+  ),
+});
+
+const SsoRevokeArgs = z.object({
+  characterId: EntityId.describe(
+    "Character whose stored token to revoke and delete",
+  ),
 });
 
 // ---------------------------------------------------------------------------
@@ -451,6 +540,7 @@ interface MethodContext {
     version?: number,
   ) => Promise<Record<string, unknown> | null>;
   queryData?: (predicate: string) => Promise<unknown[]>;
+  deleteResource?: (name: string) => Promise<void>;
 }
 
 /** Test hook: methods accept an injected fetch (stripped by swamp's argument parsing). */
@@ -704,6 +794,197 @@ const isBadNamesBatch = badBatch(404, /ensure all ids are valid/i);
 /** `POST /characters/affiliation`: 400 "Invalid character ID". */
 const isBadAffiliationBatch = badBatch(400, /invalid character id/i);
 
+// ---------------------------------------------------------------------------
+// EVE SSO
+// ---------------------------------------------------------------------------
+
+const SSO_LOGIN_INSTANCE = "sso-login";
+
+/** How long a started login can be completed. */
+const SSO_LOGIN_TTL_MS = 15 * 60_000;
+
+/** Refresh an access token that expires within this. */
+const ACCESS_TOKEN_MARGIN_MS = 60_000;
+
+/** Stored instance name of a character's token. */
+const ssoInstance = (characterId: number) => `sso-${characterId}`;
+
+/** An SSO client from the global arguments; fails clearly without a client id. */
+function ssoClient(context: MethodContext, injected: Injected): SsoClient {
+  const g = context.globalArgs;
+  if (!g.clientId) {
+    throw new Error(
+      "EVE SSO needs the global argument clientId (and callbackUrl to log in); see the README",
+    );
+  }
+  return new SsoClient({
+    userAgent: g.userAgent,
+    clientId: g.clientId,
+    clientSecret: g.clientSecret,
+    metadataUrl: g.ssoMetadataUrl,
+    signal: context.signal,
+    fetch: injected._fetch,
+  });
+}
+
+/** True when `granted` covers every scope in `needed`. */
+function missingScopes(granted: string[], needed: string[]): string[] {
+  const have = new Set(granted);
+  return needed.filter((s) => !have.has(s));
+}
+
+/**
+ * A valid access token for `characterId`: the stored one while it has more
+ * than a minute left, else a refreshed one. A rotated refresh token is stored
+ * before the access token is used, so a failure later in the run cannot lose
+ * it. Swamp runs one method of a behavior at a time, so two runs never refresh
+ * the same token at once.
+ */
+async function accessTokenFor(
+  context: MethodContext,
+  injected: Injected,
+  characterId: number,
+  neededScopes: string[],
+): Promise<{ token: string; handle: DataHandle | null }> {
+  const instance = ssoInstance(characterId);
+  let stored: SsoTokenRecord | null;
+  try {
+    stored = context.readResource
+      ? await context.readResource(instance) as SsoTokenRecord | null
+      : null;
+  } catch (err) {
+    if ((err as { code?: string })?.code === "secret_not_found") {
+      throw new Error(
+        `the vault no longer holds the SSO token of character ${characterId}; log in again with ssoLogin`,
+      );
+    }
+    throw err;
+  }
+  if (!stored) {
+    throw new Error(
+      `no SSO token stored for character ${characterId} (${instance}); log in with ssoLogin and ssoComplete`,
+    );
+  }
+  const g = context.globalArgs;
+  if (g.clientId && stored.clientId !== g.clientId) {
+    throw new Error(
+      `the token of character ${characterId} was issued to client ${stored.clientId}, not ${g.clientId}; log in again`,
+    );
+  }
+  const missing = missingScopes(stored.scopes, neededScopes);
+  if (missing.length > 0) {
+    throw new Error(
+      `the token of character ${characterId} lacks scope(s) ${
+        missing.join(", ")
+      }; log in again with them`,
+    );
+  }
+  if (
+    Date.parse(stored.accessValidUntil) - ACCESS_TOKEN_MARGIN_MS >
+      Date.now()
+  ) {
+    return { token: stored.accessToken, handle: null };
+  }
+
+  const sso = ssoClient(context, injected);
+  const resp = await sso.refresh(stored.refreshToken);
+  // The SSO may have replaced the refresh token: keep the new one even if the
+  // access token turns out to be unusable.
+  const refreshToken = resp.refresh_token ?? stored.refreshToken;
+  let claims;
+  try {
+    claims = await sso.verify(resp.access_token);
+  } catch (err) {
+    if (refreshToken !== stored.refreshToken) {
+      await context.writeResource("ssoToken", instance, {
+        ...stored,
+        refreshToken,
+        refreshedAt: new Date().toISOString(),
+      });
+    }
+    throw err;
+  }
+  if (claims.characterId !== characterId) {
+    throw new SsoError(
+      `refreshed token is for character ${claims.characterId}, not ${characterId}`,
+    );
+  }
+  if (stored.owner && claims.owner && claims.owner !== stored.owner) {
+    context.logger.warning(
+      "character {characterId} changed owner (transferred to another account) since login",
+      { characterId },
+    );
+  }
+  const record: SsoTokenRecord = {
+    ...stored,
+    characterName: claims.characterName || stored.characterName,
+    owner: claims.owner ?? stored.owner,
+    scopes: claims.scopes,
+    refreshToken,
+    accessToken: resp.access_token,
+    accessValidUntil: new Date(claims.expiresAt).toISOString(),
+    refreshedAt: new Date().toISOString(),
+  };
+  let handle: DataHandle;
+  try {
+    handle = await context.writeResource("ssoToken", instance, record);
+  } catch (err) {
+    throw new Error(
+      `refreshed the SSO token of character ${characterId} but could not store it (${
+        err instanceof Error ? err.message : String(err)
+      }); if the SSO rotated the refresh token, log in again`,
+    );
+  }
+  context.logger.info(
+    "SSO: refreshed the access token of {name} ({characterId}), valid until {expiresAt}",
+    {
+      name: record.characterName,
+      characterId,
+      expiresAt: record.accessValidUntil,
+    },
+  );
+  const stillMissing = missingScopes(claims.scopes, neededScopes);
+  if (stillMissing.length > 0) {
+    throw new Error(
+      `the token of character ${characterId} lacks scope(s) ${
+        stillMissing.join(", ")
+      }; log in again with them`,
+    );
+  }
+  return { token: resp.access_token, handle };
+}
+
+/** Pull `code` and `state` out of the callback URL (or a bare query string). */
+function callbackParams(
+  redirectUrl: string,
+): { code: string | null; state: string | null; error: string | null } {
+  const trimmed = redirectUrl.trim();
+  let params: URLSearchParams;
+  try {
+    params = new URL(trimmed).searchParams;
+  } catch {
+    params = new URLSearchParams(trimmed.replace(/^[^?]*\?/, ""));
+  }
+  const error = params.get("error");
+  return {
+    code: params.get("code"),
+    state: params.get("state"),
+    error: error
+      ? [error, params.get("error_description")].filter(Boolean).join(": ")
+      : null,
+  };
+}
+
+/** Constant-time comparison of two strings. */
+function sameText(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
 /** Resource lifetime and retention: the last 10 versions of each result. */
 const keep = { lifetime: "infinite" as const, garbageCollection: 10 };
 
@@ -720,7 +1001,15 @@ const keepSov = { lifetime: "infinite" as const, garbageCollection: 48 };
 /** The `@telecommuting/eve-esi` behavior type. */
 export const behavior = {
   type: "@telecommuting/eve-esi",
-  version: "2026.12.11.1",
+  version: "2026.12.13.1",
+  upgrades: [
+    {
+      toVersion: "2026.12.13.1",
+      description:
+        "Add optional EVE SSO arguments (clientId, clientSecret, callbackUrl, ssoMetadataUrl); existing values are unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   globalArguments: GlobalArgsSchema,
   resources: {
     status: {
@@ -828,6 +1117,22 @@ export const behavior = {
       schema: Hold,
       lifetime: "infinite" as const,
       garbageCollection: 10,
+    },
+    ssoLogin: {
+      description:
+        "A login started by ssoLogin and not yet completed (state and PKCE verifier)",
+      schema: SsoLogin,
+      lifetime: "infinite" as const,
+      garbageCollection: 1,
+      display: false,
+    },
+    ssoToken: {
+      description:
+        "A character's EVE SSO tokens (sso-<characterId>); the tokens themselves are kept in the vault",
+      schema: SsoToken,
+      lifetime: "infinite" as const,
+      garbageCollection: 2,
+      display: false,
     },
   },
   methods: {
@@ -1283,7 +1588,7 @@ export const behavior = {
 
     request: {
       description:
-        "Call any public ESI route not covered by another method, with the same etiquette and caching for single-page GETs (stored as request-<label>)",
+        "Call any ESI route not covered by another method, with the same etiquette and caching for single-page GETs (stored as request-<label>). With characterId it calls an authenticated route as that character",
       kind: "read" as const,
       arguments: RequestArgs,
       execute: (
@@ -1305,8 +1610,26 @@ export const behavior = {
             throw new Error("allPages applies to method GET only");
           }
           const url = client.buildUrl(args.path, query);
+          const characterId = args.characterId ?? null;
+          if (characterId === null && (args.scopes ?? []).length > 0) {
+            throw new Error("scopes apply only with characterId");
+          }
+          // The token is fetched (and refreshed if needed) only when a request
+          // is actually sent, not when a stored copy is reused.
+          let accessToken: string | undefined;
+          const bearer = async (): Promise<string | undefined> => {
+            if (characterId === null) return undefined;
+            accessToken ??= (await accessTokenFor(
+              context,
+              args,
+              characterId,
+              args.scopes ?? [],
+            )).token;
+            return accessToken;
+          };
           const common = {
             method,
+            characterId,
             path: args.path,
             query,
             url,
@@ -1320,6 +1643,7 @@ export const behavior = {
             const paged = await client.getAllPages<unknown>(args.path, {
               query,
               maxPages: args.maxPages ?? 50,
+              accessToken: await bearer(),
             });
             if (paged.truncated) {
               context.logger.warning(
@@ -1347,6 +1671,7 @@ export const behavior = {
               : null;
             const usable = stored !== null && stored.method === "GET" &&
               !stored.allPages && stored.url === url &&
+              (stored.characterId ?? null) === characterId &&
               stored.compatibilityDate === client.compatibilityDate &&
               stored.tenant === g.tenant && stored.language === g.language;
             if (
@@ -1362,6 +1687,7 @@ export const behavior = {
             const resp = await client.get<unknown>(args.path, {
               query,
               etag: usable ? stored.etag : null,
+              accessToken: await bearer(),
             });
             if (resp.status === 304 && usable) {
               record = {
@@ -1396,6 +1722,7 @@ export const behavior = {
           } else {
             const resp = await client.post<unknown>(args.path, args.body, {
               query,
+              accessToken: await bearer(),
             });
             record = {
               ...common,
@@ -1418,6 +1745,176 @@ export const behavior = {
           );
           return { dataHandles: [handle] };
         }),
+    },
+
+    ssoLogin: {
+      description:
+        "Start an EVE SSO login: stores state and a PKCE verifier and logs the URL to open in a browser. Finish with ssoComplete within 15 minutes",
+      arguments: SsoLoginArgs,
+      execute: async (
+        args: z.infer<typeof SsoLoginArgs> & Injected,
+        context: MethodContext,
+      ): Promise<MethodResult> => {
+        const g = context.globalArgs;
+        if (!g.callbackUrl) {
+          throw new Error(
+            "ssoLogin needs the global argument callbackUrl: the callback URL registered with the SSO application",
+          );
+        }
+        const sso = ssoClient(context, args);
+        const scopes = [...new Set(args.scopes)].sort();
+        const pkce = await newPkce();
+        const state = randomToken(16);
+        const authorizeUrl = await sso.authorizeUrl({
+          callbackUrl: g.callbackUrl,
+          scopes,
+          state,
+          codeChallenge: pkce.challenge,
+        });
+        const now = Date.now();
+        const record: SsoLoginRecord = {
+          state,
+          codeVerifier: pkce.verifier,
+          clientId: sso.clientId,
+          callbackUrl: g.callbackUrl,
+          scopes,
+          authorizeUrl,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + SSO_LOGIN_TTL_MS).toISOString(),
+        };
+        const handle = await context.writeResource(
+          "ssoLogin",
+          SSO_LOGIN_INSTANCE,
+          record,
+        );
+        context.logger.info(
+          "Open this URL, log in and pick the character: {authorizeUrl}",
+          { authorizeUrl },
+        );
+        context.logger.info(
+          "Then run ssoComplete with redirectUrl set to the URL the browser lands on (before {expiresAt})",
+          { expiresAt: record.expiresAt },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+
+    ssoComplete: {
+      description:
+        "Finish an EVE SSO login: exchange the code from the callback URL for tokens, verify them and store them as sso-<characterId>",
+      arguments: SsoCompleteArgs,
+      execute: async (
+        args: z.infer<typeof SsoCompleteArgs> & Injected,
+        context: MethodContext,
+      ): Promise<MethodResult> => {
+        const pending = context.readResource
+          ? await context.readResource(SSO_LOGIN_INSTANCE) as
+            | SsoLoginRecord
+            | null
+          : null;
+        if (!pending) {
+          throw new Error("no login in progress; start one with ssoLogin");
+        }
+        const params = callbackParams(args.redirectUrl);
+        if (params.error) {
+          throw new Error(`the SSO reported an error: ${params.error}`);
+        }
+        if (!params.code || !params.state) {
+          throw new Error(
+            "redirectUrl has no code and state; paste the whole URL the browser landed on",
+          );
+        }
+        if (!sameText(params.state, pending.state)) {
+          throw new Error(
+            "state does not match the login in progress; start again with ssoLogin",
+          );
+        }
+        if (Date.parse(pending.expiresAt) <= Date.now()) {
+          throw new Error("the login expired; start again with ssoLogin");
+        }
+        const sso = ssoClient(context, args);
+        if (sso.clientId !== pending.clientId) {
+          throw new Error(
+            "clientId changed since ssoLogin; start again with ssoLogin",
+          );
+        }
+        // The code is single-use: whatever happens next, this login is spent.
+        await context.deleteResource?.(SSO_LOGIN_INSTANCE);
+        const tokens = await sso.exchangeCode(
+          params.code,
+          pending.codeVerifier,
+        );
+        if (!tokens.refresh_token) {
+          throw new SsoError("the SSO returned no refresh token");
+        }
+        const claims = await sso.verify(tokens.access_token);
+        const missing = missingScopes(claims.scopes, pending.scopes);
+        if (missing.length > 0) {
+          context.logger.warning(
+            "the SSO granted fewer scopes than requested; missing {missing}",
+            { missing: missing.join(", ") },
+          );
+        }
+        const now = new Date().toISOString();
+        const record: SsoTokenRecord = {
+          characterId: claims.characterId,
+          characterName: claims.characterName,
+          owner: claims.owner,
+          clientId: sso.clientId,
+          scopes: claims.scopes,
+          refreshToken: tokens.refresh_token,
+          accessToken: tokens.access_token,
+          accessValidUntil: new Date(claims.expiresAt).toISOString(),
+          loggedInAt: now,
+          refreshedAt: now,
+        };
+        const handle = await context.writeResource(
+          "ssoToken",
+          ssoInstance(claims.characterId),
+          record,
+        );
+        context.logger.info(
+          "Logged in {name} ({characterId}) with {count} scope(s); stored as {instance}",
+          {
+            name: claims.characterName,
+            characterId: claims.characterId,
+            count: claims.scopes.length,
+            instance: ssoInstance(claims.characterId),
+          },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+
+    ssoRevoke: {
+      description:
+        "Revoke a character's refresh token at the SSO and delete its stored tokens (sso-<characterId>)",
+      arguments: SsoRevokeArgs,
+      execute: async (
+        args: z.infer<typeof SsoRevokeArgs> & Injected,
+        context: MethodContext,
+      ): Promise<MethodResult> => {
+        const instance = ssoInstance(args.characterId);
+        const stored = context.readResource
+          ? await context.readResource(instance) as SsoTokenRecord | null
+          : null;
+        if (!stored) {
+          throw new Error(`no SSO token stored as ${instance}`);
+        }
+        const sso = ssoClient(context, args);
+        await sso.revoke(stored.refreshToken);
+        if (!context.deleteResource) {
+          throw new Error(
+            `revoked, but this swamp cannot delete ${instance}; delete it with swamp data`,
+          );
+        }
+        await context.deleteResource(instance);
+        context.logger.info(
+          "Revoked and deleted the SSO token of {name} ({characterId})",
+          { name: stored.characterName, characterId: args.characterId },
+        );
+        return { dataHandles: [] };
+      },
     },
   },
 };

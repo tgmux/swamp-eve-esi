@@ -14,7 +14,9 @@
  * - conditional requests (`If-None-Match`) are supported, so callers can honour
  *   ESI's cache instead of refetching.
  *
- * Authenticated (EVE SSO) routes are not supported yet.
+ * Authenticated routes take an EVE SSO access token per request
+ * (`accessToken`), sent as `Authorization: Bearer`; see `sso.ts` for getting
+ * one. The token never appears in logs or errors.
  *
  * @module
  */
@@ -156,6 +158,8 @@ export interface EsiRequestOptions {
   body?: unknown;
   /** Send `If-None-Match` with this ETag. */
   etag?: string | null;
+  /** EVE SSO access token for an authenticated route. */
+  accessToken?: string;
 }
 
 /** ESI answered with an error status that the client does not retry. */
@@ -396,11 +400,16 @@ export class EsiClient {
   /** GET every page of a paginated array route, up to `maxPages`. */
   async getAllPages<T>(
     path: string,
-    options: { query?: EsiRequestOptions["query"]; maxPages?: number } = {},
+    options: {
+      query?: EsiRequestOptions["query"];
+      maxPages?: number;
+      accessToken?: string;
+    } = {},
   ): Promise<EsiPagedResult<T>> {
     const maxPages = Math.max(1, options.maxPages ?? 50);
     const first = await this.get<T[]>(path, {
       query: { ...options.query, page: 1 },
+      accessToken: options.accessToken,
     });
     const items: T[] = [...asArray<T>(first.data, path)];
     const pages = first.pages ?? 1;
@@ -409,6 +418,7 @@ export class EsiClient {
     for (let page = 2; page <= last; page++) {
       const next = await this.get<T[]>(path, {
         query: { ...options.query, page },
+        accessToken: options.accessToken,
       });
       if (
         next.pages !== first.pages || next.lastModified !== first.lastModified
@@ -449,6 +459,9 @@ export class EsiClient {
     };
     if (options.etag && method === "GET") {
       headers["If-None-Match"] = options.etag;
+    }
+    if (options.accessToken) {
+      headers["Authorization"] = `Bearer ${options.accessToken}`;
     }
     let body: string | undefined;
     if (method === "POST") {

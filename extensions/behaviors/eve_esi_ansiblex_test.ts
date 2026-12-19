@@ -6,7 +6,17 @@ import {
   GlobalArgsSchema,
   parseBridgeName,
 } from "./eve_esi.ts";
-import { CLIENT_ID, json, routedFetch } from "./_lib/fake_sso_test_util.ts";
+import {
+  claims,
+  CLIENT_ID,
+  fakeKeys,
+  json,
+  metadata,
+  METADATA_URL,
+  routedFetch,
+  signToken,
+  SSO,
+} from "./_lib/fake_sso_test_util.ts";
 
 const ESI = "https://esi.evetech.net";
 const CHAR = 2112000001;
@@ -41,6 +51,8 @@ const args = {
   maxStructures: 500,
   maxForbidden: 10,
   resolveDestinations: true,
+  forbiddenRecheckHours: 24,
+  allowEmpty: false,
 };
 
 function bridgeBody(name: string, system: number, type = 35841) {
@@ -248,12 +260,16 @@ Deno.test("ansiblexScan lists refused and gone structures and is then incomplete
     { ...args, maxForbidden: 1, _fetch: net.fetch },
     context,
   );
-  const data = getWrittenResources()[0].data as Record<string, unknown>;
-  assertEquals(data.forbidden, [2]);
+  const data = getWrittenResources()[0].data as Record<string, unknown> & {
+    forbidden: Array<{ structureId: number; checkedAt: string }>;
+    incomplete: string[];
+  };
+  assertEquals(data.forbidden.map((f) => f.structureId), [2]);
   // maxForbidden 1: lookups stop after the first 403, so 3 and 4 are left.
   assertEquals(data.missing, []);
   assertEquals(data.unprocessed, [3, 4]);
   assertEquals(data.complete, false);
+  assertEquals(data.incomplete.length, 2);
   assertEquals(net.seen.filter((r) => r.url.startsWith(STRUCT)).length, 2);
 });
 
@@ -346,4 +362,245 @@ Deno.test("ansiblexScan fails on other errors and stores nothing", async () => {
     "HTTP 400",
   );
   assertEquals(getWrittenResources().length, 0);
+});
+
+/** Run one scan and return what it stored (or null) and what it sent. */
+async function scan(
+  routes: Parameters<typeof routedFetch>[0],
+  stored: Record<string, unknown> | null = null,
+  overrides: Partial<typeof args> = {},
+) {
+  const net = routedFetch(routes);
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      [`sso-${CHAR}`]: storedToken(),
+      ...(stored ? { [`ansiblex-${CHAR}`]: stored } : {}),
+    },
+  });
+  await behavior.methods.ansiblexScan.execute(
+    { ...args, ...overrides, _fetch: net.fetch },
+    context,
+  );
+  const w = getWrittenResources().find((r) => r.specName === "ansiblex");
+  return {
+    net,
+    data: (w?.data ?? null) as
+      | null
+      | Record<string, unknown> & {
+        bridges: Array<Record<string, unknown>>;
+        forbidden: Array<{ structureId: number; checkedAt: string }>;
+        unprocessed: number[];
+        incomplete: string[];
+        complete: boolean;
+        importText: string;
+      },
+  };
+}
+
+/** A complete earlier scan (from the standard network), with everything expired. */
+async function expiredScan() {
+  const net = network();
+  const one = createModelTestContext({
+    globalArgs,
+    storedResources: { [`sso-${CHAR}`]: storedToken() },
+  });
+  await behavior.methods.ansiblexScan.execute(
+    { ...args, _fetch: net.fetch },
+    one.context,
+  );
+  type Entry = Record<string, unknown> & { structureId: number };
+  const prev = one.getWrittenResources()[0].data as Record<string, unknown> & {
+    search: Record<string, unknown>;
+    bridges: Entry[];
+    otherStructures: Entry[];
+  };
+  const past = new Date(Date.now() - 1000).toISOString();
+  return {
+    ...prev,
+    search: { ...prev.search, expiresAt: past },
+    bridges: prev.bridges.map((b) => ({ ...b, expiresAt: past })),
+    otherStructures: prev.otherStructures.map((b) => ({
+      ...b,
+      expiresAt: past,
+    })),
+  };
+}
+
+Deno.test("an empty search after a scan with bridges is incomplete unless allowEmpty", async () => {
+  const prev = await expiredScan();
+  const routes = { [`GET ${SEARCH}`]: () => json({}) };
+  const { data } = await scan(routes, prev);
+  assertEquals(data?.bridges, []);
+  assertEquals(data?.complete, false);
+  assert(data?.incomplete[0].includes("found nothing"));
+
+  // A second empty scan in a row is still incomplete.
+  const twice = await scan(routes, data);
+  assertEquals(twice.data?.complete, false);
+  assertEquals(twice.data?.lastNonEmptyBridges, 2);
+
+  const accepted = await scan(routes, prev, { allowEmpty: true });
+  assertEquals(accepted.data?.complete, true);
+  assertEquals(accepted.data?.lastNonEmptyBridges, 0);
+  const after = await scan(routes, accepted.data);
+  assertEquals(after.data?.complete, true);
+});
+
+Deno.test("a search with no body fails and stores nothing", async () => {
+  await assertRejects(
+    () =>
+      scan({ [`GET ${SEARCH}`]: () => new Response(null, { status: 200 }) }),
+    Error,
+    "not an array of ids",
+  );
+});
+
+Deno.test("a search result count at a possible ESI cap is incomplete", async () => {
+  const ids = Array.from({ length: 500 }, (_, i) => i + 1);
+  const { data } = await scan(
+    {
+      [`GET ${SEARCH}`]: () => json({ structure: ids }),
+      [`GET ${STRUCT}/1`]: () => json({ error: "Structure not found" }, 404),
+    },
+    null,
+    { maxStructures: 1 },
+  );
+  assertEquals(data?.complete, false);
+  assert(data?.incomplete.some((r) => r.includes("round number")));
+});
+
+Deno.test("fresh copies do not count against maxStructures; leftovers go first next run", async () => {
+  // Bridge 1 is still fresh, 2 and 3 were left unprocessed last run.
+  const fresh = new Date(Date.now() + 3_600_000).toISOString();
+  const prev = await expiredScan();
+  const stored = {
+    ...prev,
+    search: { ...prev.search, expiresAt: fresh },
+    bridges: prev.bridges.filter((b) => b.structureId === 1).map((b) => ({
+      ...b,
+      expiresAt: fresh,
+    })),
+    otherStructures: [],
+    unprocessed: [3],
+    complete: false,
+  };
+  const { net, data } = await scan(
+    {
+      [`GET ${STRUCT}/2`]: () =>
+        json(bridgeBody("5-CQDA \u00bb 1DQ1-A", 30004774)),
+      [`GET ${STRUCT}/3`]: () =>
+        json(bridgeBody("1DQ1-A \u00bb Keepstar", 30004759, 35834)),
+      [`POST ${ESI}/universe/ids`]: () =>
+        json({ systems: [{ id: 30004759, name: "1DQ1-A" }] }),
+    },
+    stored,
+    { maxStructures: 1 },
+  );
+  // One request allowed: it goes to 3 (left over), not 2.
+  assertEquals(
+    net.seen.filter((r) => r.url.startsWith(STRUCT)).map((r) => r.url),
+    [
+      `${STRUCT}/3`,
+    ],
+  );
+  assertEquals(data?.bridges.map((b) => b.structureId), [1]);
+  assertEquals(data?.unprocessed, [2]);
+});
+
+Deno.test("a structure refused recently is not asked again until forbiddenRecheckHours", async () => {
+  const prev = await expiredScan();
+  const recently = new Date(Date.now() - 3_600_000).toISOString();
+  const stored = {
+    ...prev,
+    bridges: prev.bridges.filter((b) => b.structureId === 1),
+    forbidden: [{ structureId: 2, checkedAt: recently }],
+  };
+  const notModified = () =>
+    new Response(null, { status: 304, headers: { "Expires": inAnHour() } });
+  const routes = {
+    [`GET ${SEARCH}`]: notModified,
+    [`GET ${STRUCT}/1`]: notModified,
+    [`GET ${STRUCT}/2`]: () => json({ error: "Forbidden" }, 403),
+    [`GET ${STRUCT}/3`]: notModified,
+  };
+  const { net, data } = await scan(routes, stored);
+  assert(!net.seen.some((r) => r.url === `${STRUCT}/2`));
+  assertEquals(data?.forbidden, [{ structureId: 2, checkedAt: recently }]);
+  assertEquals(data?.complete, false);
+
+  const again = await scan(routes, stored, { forbiddenRecheckHours: 0.5 });
+  assert(again.net.seen.some((r) => r.url === `${STRUCT}/2`));
+  assert(again.data?.forbidden[0].checkedAt !== recently);
+});
+
+Deno.test("a bridge known only by name stays out of importText unless its destination resolves", async () => {
+  const typeless = (name: string) => {
+    const b: Record<string, unknown> = bridgeBody(name, 30004759);
+    delete b.type_id;
+    return b;
+  };
+  const { data } = await scan({
+    [`GET ${SEARCH}`]: () => json({ structure: [1, 2] }),
+    [`GET ${STRUCT}/1`]: () => json(typeless("1DQ1-A \u00bb Keepstar")),
+    [`GET ${STRUCT}/2`]: () => json(typeless("1DQ1-A \u00bb 5-CQDA")),
+    [`POST ${ESI}/universe/ids`]: () =>
+      json({ systems: [{ id: 30004774, name: "5-CQDA" }] }),
+  });
+  assertEquals(data?.bridges.length, 2);
+  assertEquals(data?.importText, "1DQ1-A \u00bb 5-CQDA");
+  // The one left out could be a real bridge: not complete.
+  assertEquals(data?.complete, false);
+  assert(data?.incomplete[0].includes("left out of importText"));
+});
+
+Deno.test("a failed destination lookup keeps the scan but marks it incomplete", async () => {
+  const { data } = await scan({
+    [`GET ${SEARCH}`]: () => json({ structure: [1] }),
+    [`GET ${STRUCT}/1`]: () =>
+      json(bridgeBody("1DQ1-A \u00bb 5-CQDA", 30004759)),
+    [`POST ${ESI}/universe/ids`]: () => json({ systems: "nope" }),
+  });
+  assertEquals(data?.bridges[0].toSystemId, null);
+  assertEquals(data?.complete, false);
+  assert(data?.incomplete[0].includes("could not be resolved"));
+  // An Ansiblex by type is still listed for the importer.
+  assertEquals(data?.importText, "1DQ1-A \u00bb 5-CQDA");
+});
+
+Deno.test("an access token that nears expiry during a scan is refreshed", async () => {
+  const keys = await fakeKeys();
+  const access = await signToken(keys, claims({ scp: ANSIBLEX_SCOPES }));
+  const net = routedFetch({
+    [`GET ${SEARCH}`]: async () => {
+      await new Promise((r) => setTimeout(r, 400));
+      return json({ structure: [1] });
+    },
+    [`GET ${STRUCT}/1`]: () =>
+      json(bridgeBody("1DQ1-A \u00bb 5-CQDA", 30004759)),
+    [`POST ${ESI}/universe/ids`]: () =>
+      json({ systems: [{ id: 30004774, name: "5-CQDA" }] }),
+    [`GET ${METADATA_URL}`]: () => json(metadata),
+    [`GET ${SSO}/oauth/jwks`]: () => json(keys.jwks),
+    [`POST ${SSO}/v2/oauth/token`]: () =>
+      json({ access_token: access, expires_in: 1199, token_type: "Bearer" }),
+  });
+  const { context } = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      [`sso-${CHAR}`]: {
+        ...storedToken(),
+        // Just over the one-minute margin when the scan starts.
+        accessValidUntil: new Date(Date.now() + 60_300).toISOString(),
+      },
+    },
+  });
+  await behavior.methods.ansiblexScan.execute(
+    { ...args, _fetch: net.fetch },
+    context,
+  );
+  const auth = (url: string) =>
+    net.seen.find((r) => r.url.startsWith(url))?.headers.get("Authorization");
+  assertEquals(auth(SEARCH), "Bearer access-1");
+  assertEquals(auth(`${STRUCT}/1`), `Bearer ${access}`);
 });

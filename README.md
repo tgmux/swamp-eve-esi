@@ -198,16 +198,25 @@ The stored result is `ansiblex-<characterId>`:
 
 - `bridges`: structure id, name, system, owner corporation, position,
   `fromSystemName`, `toSystemName`, `toSystemId` and `label`.
-- `forbidden`: structures that answered 403. Each 403 costs ESI error budget, so
-  the scan stops looking structures up after `maxForbidden` of them (default
-  10).
+- `forbidden`: structures that answered 403, with when. Each 403 costs ESI error
+  budget, so the scan stops sending lookups after `maxForbidden` of them
+  (default 10), and asks again about a refused structure only after
+  `forbiddenRecheckHours` (default 24).
 - `missing`: structures that answered 404, i.e. gone.
-- `unprocessed`: structures left once `maxStructures` (default 500) or
-  `maxForbidden` was reached.
-- `complete`: true only when nothing was refused or left unprocessed. Only then
-  does a bridge missing from the scan mean the bridge is gone; treat an
-  incomplete scan as a partial list.
-- `importText`: the bridge names, one per line.
+- `unprocessed`: structures left once `maxStructures` lookups (default 500) or
+  `maxForbidden` refusals were reached. Copies still before their `Expires` are
+  reused and don't count, and the next run looks up the leftovers first, so a
+  large network is covered over a few runs.
+- `complete`: true only when nothing was refused or left unprocessed, the search
+  count isn't a round number ESI might cap at (a multiple of 500), destination
+  lookups worked, every bridge made it into `importText`, and the search didn't
+  come back empty after a scan that had bridges (`allowEmpty` accepts that;
+  until then every empty scan is incomplete). Only then does a bridge missing
+  from the scan mean the bridge is gone; treat an incomplete scan as a partial
+  list. `incomplete` says why. A character that can always see a structure it
+  may not look up never gets a complete scan: import its scans as partial lists.
+- `importText`: the bridge names, one per line: Ansiblexes by type, and bridges
+  known only by name whose destination resolved to a system.
 
 Corporation routes also need an in-game role on the character (for example
 Station_Manager for `/corporations/{id}/structures`, Director for starbases and

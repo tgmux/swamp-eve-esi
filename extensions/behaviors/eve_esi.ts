@@ -377,15 +377,24 @@ const AnsiblexScan = z.object({
   otherStructures: z.array(StructureInfo).describe(
     "Structures the search found that are not Ansiblexes",
   ),
-  forbidden: z.array(z.number()).describe(
-    "Structures ESI refused (403: not on their access list)",
+  forbidden: z.array(z.object({
+    structureId: z.number(),
+    checkedAt: z.string().describe("When ESI last refused it"),
+  })).describe(
+    "Structures ESI refused (403: not on their access list); asked again after forbiddenRecheckHours",
   ),
   missing: z.array(z.number()).describe("Structures ESI no longer knows (404)"),
   unprocessed: z.array(z.number()).describe(
-    "Structures not looked up: maxStructures or maxForbidden reached",
+    "Structures not looked up: maxStructures or maxForbidden reached (looked up first next run)",
   ),
   complete: z.boolean().describe(
-    "True when every structure found was looked up: bridges absent from this scan are gone. False: treat it as a partial list",
+    "True when every structure found was looked up and nothing looks truncated: bridges absent from this scan are gone. False: treat it as a partial list (see incomplete)",
+  ),
+  incomplete: z.array(z.string()).describe(
+    "Why complete is false; empty when it is true",
+  ),
+  lastNonEmptyBridges: z.number().describe(
+    "Bridges in the latest scan whose search found something (carried over empty searches, reset by allowEmpty)",
   ),
   importText: z.string().describe(
     'Bridge names, one per line ("FROM » TO - label"), for a bridge-list importer',
@@ -569,13 +578,19 @@ const AnsiblexScanArgs = z.object({
     "Character to search as (logged in with ssoLogin with the scopes esi-search.search_structures.v1 and esi-universe.read_structures.v1); it sees the bridges on its access lists",
   ),
   maxStructures: z.number().int().min(1).max(2000).default(500).describe(
-    "Most structures to look up in one run; the rest are listed as unprocessed",
+    "Most structure requests to send in one run (copies still before their Expires are reused and do not count); the rest are listed as unprocessed and requested first next run",
   ),
   maxForbidden: z.number().int().min(1).max(50).default(10).describe(
     "Stop looking structures up after this many 403s (each costs ESI error budget); the rest are listed as unprocessed",
   ),
   resolveDestinations: z.boolean().default(true).describe(
     "Resolve destination system names to ids with POST /universe/ids",
+  ),
+  forbiddenRecheckHours: z.number().min(0).max(720).default(24).describe(
+    "Ask again about a structure ESI refused only after this many hours (each refusal costs ESI error budget)",
+  ),
+  allowEmpty: z.boolean().default(false).describe(
+    "Accept a search that finds nothing as complete even though the previous scan had bridges (otherwise it is marked incomplete, so an importer does not remove the whole network)",
   ),
 });
 
@@ -891,6 +906,12 @@ export const ANSIBLEX_TYPE_ID = 35841;
  */
 export const ANSIBLEX_SEARCH = " \u00bb ";
 
+/**
+ * A search result count that is a multiple of this may be ESI's cap rather
+ * than every match (not yet checked against Tranquility).
+ */
+const SEARCH_SUSPECT_CAP = 500;
+
 /** Scopes `ansiblexScan` needs. */
 export const ANSIBLEX_SCOPES = [
   "esi-search.search_structures.v1",
@@ -1014,7 +1035,7 @@ async function accessTokenFor(
   injected: Injected,
   characterId: number,
   neededScopes: string[],
-): Promise<{ token: string; handle: DataHandle | null }> {
+): Promise<{ token: string; validUntil: number; handle: DataHandle | null }> {
   const instance = ssoInstance(characterId);
   let stored: SsoTokenRecord | null;
   try {
@@ -1052,7 +1073,11 @@ async function accessTokenFor(
     Date.parse(stored.accessValidUntil) - ACCESS_TOKEN_MARGIN_MS >
       Date.now()
   ) {
-    return { token: stored.accessToken, handle: null };
+    return {
+      token: stored.accessToken,
+      validUntil: Date.parse(stored.accessValidUntil),
+      handle: null,
+    };
   }
 
   const sso = ssoClient(context, injected);
@@ -1120,7 +1145,7 @@ async function accessTokenFor(
       }; log in again with them`,
     );
   }
-  return { token: resp.access_token, handle };
+  return { token: resp.access_token, validUntil: claims.expiresAt, handle };
 }
 
 /** Pull `code` and `state` out of the callback URL (or a bare query string). */
@@ -1951,17 +1976,27 @@ export const behavior = {
             prev.compatibilityDate === client.compatibilityDate &&
             prev.tenant === g.tenant;
 
-          // The token is checked (scopes) and refreshed only when a request is sent.
-          let accessToken: string | undefined;
+          // The token is checked (scopes) and refreshed only when a request is
+          // sent, and again whenever it nears expiry during a long scan.
+          // A token refreshed in this run is used until it really expires, so
+          // a short-lived token or a fast clock cannot cause a refresh per request.
+          let token:
+            | { token: string; validUntil: number; refreshed: boolean }
+            | undefined;
           const bearer = async (): Promise<string> => {
-            accessToken ??= (await accessTokenFor(
-              context,
-              args,
-              characterId,
-              ANSIBLEX_SCOPES,
-            )).token;
-            return accessToken;
+            const margin = token?.refreshed ? 0 : ACCESS_TOKEN_MARGIN_MS;
+            if (!token || token.validUntil - margin <= Date.now()) {
+              const t = await accessTokenFor(
+                context,
+                args,
+                characterId,
+                ANSIBLEX_SCOPES,
+              );
+              token = { ...t, refreshed: t.handle !== null };
+            }
+            return token.token;
           };
+          const incomplete: string[] = [];
 
           // 1. The search, cached like any GET.
           const searchPath = `/characters/${characterId}/search`;
@@ -1993,7 +2028,10 @@ export const behavior = {
                 source: "not-modified",
               };
             } else {
-              const ids = resp.data?.structure ?? [];
+              // ESI answers {} when nothing matches; no body at all is an error.
+              const ids = resp.data === undefined || resp.data === null
+                ? undefined
+                : resp.data.structure ?? [];
               if (
                 !Array.isArray(ids) || !ids.every((id) => Number.isInteger(id))
               ) {
@@ -2016,48 +2054,94 @@ export const behavior = {
               };
             }
           }
+          const found = search.structureIds.length;
           context.logger.info("search: {count} structure(s) ({source})", {
-            count: search.structureIds.length,
+            count: found,
             source: search.source,
           });
+          if (found > 0 && found % SEARCH_SUSPECT_CAP === 0) {
+            incomplete.push(
+              `the search returned ${found} structures, a round number ESI may cap results at`,
+            );
+          }
+          // Kept across empty searches, so a second empty scan in a row is
+          // still suspect.
+          const prevBridges = prev
+            ? (prev.lastNonEmptyBridges ?? prev.bridges.length)
+            : 0;
+          if (found === 0 && prevBridges > 0 && !args.allowEmpty) {
+            incomplete.push(
+              `the search found nothing, but the last scan that found structures had ${prevBridges} bridge(s) (pass allowEmpty to accept)`,
+            );
+          }
 
-          // 2. Each structure, reusing a copy still before its Expires and
-          // revalidating an expired one with its ETag.
+          // 2. Each structure. A copy still before its Expires is reused (free,
+          // not counted against the caps); a structure ESI refused is asked
+          // again only after forbiddenRecheckHours; the rest are requested,
+          // those left over last run first, refused ones last.
           const previous = new Map<number, StructureInfoRecord>();
+          const prevForbidden = new Map<number, string>();
+          const prevUnprocessed = new Set<number>();
           if (comparable) {
             for (const s of [...prev.bridges, ...prev.otherStructures]) {
               previous.set(s.structureId, s);
             }
+            for (const f of prev.forbidden) {
+              prevForbidden.set(f.structureId, f.checkedAt);
+            }
+            for (const id of prev.unprocessed) prevUnprocessed.add(id);
           }
+          const recheckMs = (args.forbiddenRecheckHours ?? 24) * 3_600_000;
           const looked: StructureInfoRecord[] = [];
-          const forbidden: number[] = [];
+          const forbidden: AnsiblexScanRecord["forbidden"] = [];
           const missing: number[] = [];
           const unprocessed: number[] = [];
-          let sent = search.source !== "stored";
+          const toSend: number[] = [];
           for (const id of search.structureIds) {
-            if (
-              looked.length + missing.length + forbidden.length >=
-                maxStructures || forbidden.length >= maxForbidden
-            ) {
-              unprocessed.push(id);
-              continue;
-            }
             const old = previous.get(id);
             if (old && fresh(old.expiresAt)) {
               looked.push({ ...old, source: "stored" });
               continue;
             }
+            const refusedAt = prevForbidden.get(id);
+            if (
+              refusedAt !== undefined &&
+              Date.parse(refusedAt) + recheckMs > Date.now()
+            ) {
+              forbidden.push({ structureId: id, checkedAt: refusedAt });
+              continue;
+            }
+            toSend.push(id);
+          }
+          const rank = (id: number) =>
+            prevUnprocessed.has(id) ? 0 : prevForbidden.has(id) ? 2 : 1;
+          toSend.sort((a, b) => rank(a) - rank(b) || a - b);
+
+          let sent = search.source !== "stored";
+          let requests = 0;
+          let refusals = 0;
+          for (const id of toSend) {
+            if (requests >= maxStructures || refusals >= maxForbidden) {
+              unprocessed.push(id);
+              continue;
+            }
+            const old = previous.get(id);
             const path = `/universe/structures/${id}`;
             let resp;
             try {
               sent = true;
+              requests++;
               resp = await client.get<StructureBody>(path, {
                 etag: old?.etag ?? null,
                 accessToken: await bearer(),
               });
             } catch (err) {
               if (err instanceof EsiError && err.status === 403) {
-                forbidden.push(id);
+                refusals++;
+                forbidden.push({
+                  structureId: id,
+                  checkedAt: new Date().toISOString(),
+                });
                 continue;
               }
               if (err instanceof EsiError && err.status === 404) {
@@ -2092,15 +2176,28 @@ export const behavior = {
               source: "esi",
             });
           }
-          if (forbidden.length >= maxForbidden && unprocessed.length > 0) {
+          if (refusals >= maxForbidden && unprocessed.length > 0) {
             context.logger.warning(
               "stopped after {forbidden} refused structure(s) (maxForbidden); {count} not looked up",
-              { forbidden: forbidden.length, count: unprocessed.length },
+              { forbidden: refusals, count: unprocessed.length },
             );
           } else if (unprocessed.length > 0) {
             context.logger.warning(
-              "looked up {max} structure(s) (maxStructures); {count} not looked up",
+              "sent {max} structure request(s) (maxStructures); {count} not looked up",
               { max: maxStructures, count: unprocessed.length },
+            );
+          }
+          looked.sort((a, b) => a.structureId - b.structureId);
+          forbidden.sort((a, b) => a.structureId - b.structureId);
+          unprocessed.sort((a, b) => a - b);
+          if (forbidden.length > 0) {
+            incomplete.push(
+              `${forbidden.length} structure(s) refused (403), so they may be bridges`,
+            );
+          }
+          if (unprocessed.length > 0) {
+            incomplete.push(
+              `${unprocessed.length} structure(s) not looked up (maxStructures or maxForbidden)`,
             );
           }
 
@@ -2118,11 +2215,44 @@ export const behavior = {
             const ids = new Map<string, number>();
             for (let i = 0; i < names.length; i += 500) {
               sent = true;
-              const resp = await client.post<
-                { systems?: Array<{ id: number; name: string }> }
-              >("/universe/ids", names.slice(i, i + 500));
-              for (const s of resp.data?.systems ?? []) {
-                ids.set(s.name.toLowerCase(), s.id);
+              try {
+                const resp = await client.post<{ systems?: unknown }>(
+                  "/universe/ids",
+                  names.slice(i, i + 500),
+                );
+                const systems = resp.data?.systems ?? [];
+                if (
+                  !Array.isArray(systems) ||
+                  !systems.every((x) =>
+                    x !== null && typeof x === "object" &&
+                    Number.isInteger((x as { id?: unknown }).id) &&
+                    typeof (x as { name?: unknown }).name === "string"
+                  )
+                ) {
+                  throw new EsiError(
+                    "ESI POST /universe/ids: systems is not a list of {id, name}",
+                    resp.status,
+                    resp.url,
+                    JSON.stringify(resp.data ?? null).slice(0, 500),
+                  );
+                }
+                for (
+                  const x of systems as Array<{ id: number; name: string }>
+                ) {
+                  ids.set(x.name.toLowerCase(), x.id);
+                }
+              } catch (err) {
+                // A hold still stops the run; any other ESI error leaves the
+                // destinations unresolved and the scan marked incomplete.
+                if (!(err instanceof EsiError)) throw err;
+                context.logger.warning(
+                  "could not resolve destination names: {error}",
+                  { error: err.message },
+                );
+                incomplete.push(
+                  `destination names could not be resolved (${err.message})`,
+                );
+                break;
               }
             }
             for (const b of bridges) {
@@ -2144,6 +2274,18 @@ export const behavior = {
             }
           }
 
+          // A bridge the importer will not see would read as removed.
+          const importable = bridges.filter((b) => b.toSystemName !== null &&
+            (b.typeId === ANSIBLEX_TYPE_ID || b.toSystemId !== null)
+          );
+          if (importable.length < bridges.length) {
+            incomplete.push(
+              `${
+                bridges.length - importable.length
+              } bridge(s) known only by name have no resolved destination and are left out of importText`,
+            );
+          }
+
           if (!sent) {
             context.logger.info(
               "{instance}: everything fresh until its Expires; nothing sent or stored",
@@ -2162,9 +2304,16 @@ export const behavior = {
             forbidden,
             missing,
             unprocessed,
-            complete: forbidden.length === 0 && unprocessed.length === 0,
-            importText: bridges.filter((b) => b.toSystemName !== null)
-              .map((b) => b.name).join("\n"),
+            complete: incomplete.length === 0,
+            incomplete,
+            lastNonEmptyBridges: found > 0
+              ? bridges.length
+              : args.allowEmpty
+              ? 0
+              : prevBridges,
+            // An Ansiblex by type, or one recognized by name whose destination
+            // is a real system; anything else would be noise for an importer.
+            importText: importable.map((b) => b.name).join("\n"),
           };
           const handle = await context.writeResource(
             "ansiblex",
@@ -2339,11 +2488,26 @@ export const behavior = {
         if (!stored) {
           throw new Error(`no SSO token stored as ${instance}`);
         }
-        const sso = ssoClient(context, args);
-        await sso.revoke(stored.refreshToken);
         if (!context.deleteResource) {
           throw new Error(
-            `revoked, but this swamp cannot delete ${instance}; delete it with swamp data`,
+            `this swamp cannot delete ${instance}; nothing revoked. Revoke the application's access on the EVE website and delete ${instance} with swamp data`,
+          );
+        }
+        const sso = ssoClient(context, args);
+        try {
+          await sso.revoke(stored.refreshToken);
+        } catch (err) {
+          // A token the SSO no longer accepts is already dead: delete it anyway.
+          if (
+            !(err instanceof SsoError) ||
+            (err.oauthError !== "invalid_grant" &&
+              err.oauthError !== "invalid_token")
+          ) {
+            throw err;
+          }
+          context.logger.warning(
+            "the SSO no longer accepts the refresh token of character {characterId} ({error}); deleting it",
+            { characterId: args.characterId, error: err.oauthError },
           );
         }
         await context.deleteResource(instance);

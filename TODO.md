@@ -13,8 +13,14 @@ Done in 2026.12.13.1: `ssoLogin`, `ssoComplete`, `ssoRevoke`, and `request` with
   structures, starbases, customs offices, skyhooks, sovereignty hubs), each with
   its scope listed, paging, and the corporation role it needs. `ansiblexScan`
   (2026.12.18.1) is the first. Check against Tranquility whether ESI's structure
-  search caps its results (a scan that finds exactly 500 or 1000 structures may
-  be truncated), and whether it accepts the search text with spaces sent as %20.
+  search caps its results (until then a count that is a multiple of 500 marks
+  the scan incomplete), and whether it accepts the search text with spaces sent
+  as %20.
+- `ansiblexScan`: store what was looked up so far when a hold stops a scan
+  part-way (now nothing is stored, and the next run repeats the lookups).
+- SSO: keep only the current `ssoToken` version (garbageCollection 2 keeps the
+  previous refresh token), revoke the old refresh token on re-login or rotation,
+  and check that deleting the resource removes its vault secrets.
 - A login that listens on a localhost callback, so the URL needn't be copied.
 - Check the SSO metadata URL for Singularity before documenting it.
 

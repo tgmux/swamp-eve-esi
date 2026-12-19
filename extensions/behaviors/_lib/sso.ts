@@ -529,6 +529,9 @@ export class SsoClient {
         const resp = await this.#fetch(url, {
           ...init,
           headers,
+          // A redirected POST would carry the code or refresh token to
+          // wherever it points; the SSO has no reason to redirect one.
+          redirect: init.method === "POST" ? "error" : init.redirect,
           signal: AbortSignal.any(signals),
         });
         if (retry && resp.status >= 500 && attempt === 0) {

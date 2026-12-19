@@ -362,3 +362,43 @@ Deno.test("ssoRevoke revokes the refresh token and deletes the stored tokens", a
   );
   assertEquals(deleted, [`sso-${CHAR}`]);
 });
+
+Deno.test("ssoRevoke deletes a token the SSO no longer accepts", async () => {
+  const net = routedFetch({
+    [`GET ${METADATA_URL}`]: () => json(metadata),
+    [`POST ${SSO}/v2/oauth/revoke`]: () =>
+      json({ error: "invalid_grant", error_description: "expired" }, 400),
+  });
+  const { context } = createModelTestContext({
+    globalArgs,
+    storedResources: { [`sso-${CHAR}`]: storedToken() },
+  });
+  const { ctx, deleted } = withDeletes(context);
+  await behavior.methods.ssoRevoke.execute(
+    { characterId: CHAR, _fetch: net.fetch },
+    ctx,
+  );
+  assertEquals(deleted, [`sso-${CHAR}`]);
+});
+
+Deno.test("ssoRevoke keeps the token when the SSO fails otherwise", async () => {
+  const net = routedFetch({
+    [`GET ${METADATA_URL}`]: () => json(metadata),
+    [`POST ${SSO}/v2/oauth/revoke`]: () => json({ error: "server_error" }, 500),
+  });
+  const { context } = createModelTestContext({
+    globalArgs,
+    storedResources: { [`sso-${CHAR}`]: storedToken() },
+  });
+  const { ctx, deleted } = withDeletes(context);
+  await assertRejects(
+    () =>
+      behavior.methods.ssoRevoke.execute(
+        { characterId: CHAR, _fetch: net.fetch },
+        ctx,
+      ),
+    Error,
+    "500",
+  );
+  assertEquals(deleted, []);
+});

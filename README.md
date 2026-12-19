@@ -45,21 +45,22 @@ Read results with CEL, for example in a workflow step:
 members: ${{ data.latest("esi", "corporation-109299958").attributes.data.member_count }}
 ```
 
-| Method           | ESI route(s)                                           | Stored as                                  |
-| ---------------- | ------------------------------------------------------ | ------------------------------------------ |
-| `status`         | `GET /status`                                          | `status`                                   |
-| `character`      | `GET /characters/{id}`, `.../corporationhistory`       | `character-<id>`, `corphistory-<id>`       |
-| `corporation`    | `GET /corporations/{id}`, `.../alliancehistory`        | `corporation-<id>`, `alliancehistory-<id>` |
-| `alliance`       | `GET /alliances/{id}`, `.../corporations`              | `alliance-<id>`, `alliancecorps-<id>`      |
-| `killmail`       | `GET /killmails/{id}/{hash}`                           | `killmail-<id>`                            |
-| `resolveNames`   | `POST /universe/names` (batches of 1000)               | `names-<label>`                            |
-| `resolveIds`     | `POST /universe/ids` (batches of 500)                  | `ids-<label>`                              |
-| `affiliations`   | `POST /characters/affiliation` (batches of 1000)       | `affiliations-<label>`                     |
-| `sovereignty`    | `GET /sovereignty/systems`, `/sovereignty/campaigns`   | `sov-systems`, `sov-campaigns`             |
-| `systemActivity` | `GET /universe/system_kills`, `/universe/system_jumps` | `system-kills`, `system-jumps`             |
-| `marketHistory`  | `GET /markets/{region}/history?type_id=`               | `market-history-<region>-<type>`           |
-| `route`          | `POST /route/{origin}/{destination}`                   | `route-<origin>-<destination>`             |
-| `request`        | any public route, optionally all pages                 | `request-<label>`                          |
+| Method           | ESI route(s)                                                                       | Stored as                                  |
+| ---------------- | ---------------------------------------------------------------------------------- | ------------------------------------------ |
+| `status`         | `GET /status`                                                                      | `status`                                   |
+| `character`      | `GET /characters/{id}`, `.../corporationhistory`                                   | `character-<id>`, `corphistory-<id>`       |
+| `corporation`    | `GET /corporations/{id}`, `.../alliancehistory`                                    | `corporation-<id>`, `alliancehistory-<id>` |
+| `alliance`       | `GET /alliances/{id}`, `.../corporations`                                          | `alliance-<id>`, `alliancecorps-<id>`      |
+| `killmail`       | `GET /killmails/{id}/{hash}`                                                       | `killmail-<id>`                            |
+| `resolveNames`   | `POST /universe/names` (batches of 1000)                                           | `names-<label>`                            |
+| `resolveIds`     | `POST /universe/ids` (batches of 500)                                              | `ids-<label>`                              |
+| `affiliations`   | `POST /characters/affiliation` (batches of 1000)                                   | `affiliations-<label>`                     |
+| `sovereignty`    | `GET /sovereignty/systems`, `/sovereignty/campaigns`                               | `sov-systems`, `sov-campaigns`             |
+| `systemActivity` | `GET /universe/system_kills`, `/universe/system_jumps`                             | `system-kills`, `system-jumps`             |
+| `marketHistory`  | `GET /markets/{region}/history?type_id=`                                           | `market-history-<region>-<type>`           |
+| `route`          | `POST /route/{origin}/{destination}`                                               | `route-<origin>-<destination>`             |
+| `request`        | any public route, optionally all pages                                             | `request-<label>`                          |
+| `ansiblexScan`   | structure search as a character, `/universe/structures/{id}`, `POST /universe/ids` | `ansiblex-<characterId>`                   |
 
 GET results are stored in an envelope: `url`, `fetchedAt`, `expiresAt`, `etag`,
 `compatibilityDate`, `tenant`, `language`, `source` and the response itself
@@ -167,6 +168,46 @@ Global arguments: `userAgent` (required), `compatibilityDate`, `baseUrl`,
    never reused.
 5. **Log out** with `ssoRevoke --input characterId=...`: it revokes the refresh
    token at the SSO and deletes `sso-<characterId>`.
+
+### Ansiblex jump bridges
+
+No public route lists jump bridges: a bridge's name ("FROM » TO - label") is
+visible only to characters on its access list. `ansiblexScan` finds the bridges
+one logged-in character can see:
+
+```sh
+swamp behavior run esi ansiblexScan --input characterId=2112000001
+```
+
+The character needs the scopes `esi-search.search_structures.v1` and
+`esi-universe.read_structures.v1`. The scan works in three steps:
+
+1. It searches structure names for `" » "` as the character. ESI's search needs
+   at least 3 characters, so the spaces count.
+2. It looks up each structure found. Ansiblexes (type 35841, or a "FROM » TO"
+   name when ESI omits the type) go to `bridges`, anything else to
+   `otherStructures`.
+3. It resolves the destination names to system ids with `POST /universe/ids`
+   (`resolveDestinations`, default on).
+
+Each search result and structure is stored with its `Expires` and `ETag`. A scan
+before they expire sends and stores nothing. After that, the scan revalidates
+with `If-None-Match`.
+
+The stored result is `ansiblex-<characterId>`:
+
+- `bridges`: structure id, name, system, owner corporation, position,
+  `fromSystemName`, `toSystemName`, `toSystemId` and `label`.
+- `forbidden`: structures that answered 403. Each 403 costs ESI error budget, so
+  the scan stops looking structures up after `maxForbidden` of them (default
+  10).
+- `missing`: structures that answered 404, i.e. gone.
+- `unprocessed`: structures left once `maxStructures` (default 500) or
+  `maxForbidden` was reached.
+- `complete`: true only when nothing was refused or left unprocessed. Only then
+  does a bridge missing from the scan mean the bridge is gone; treat an
+  incomplete scan as a partial list.
+- `importText`: the bridge names, one per line.
 
 Corporation routes also need an in-game role on the character (for example
 Station_Manager for `/corporations/{id}/structures`, Director for starbases and

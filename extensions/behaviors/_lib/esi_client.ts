@@ -377,6 +377,10 @@ export class EsiClient {
         Array.isArray(value) ? value.join(",") : String(value),
       );
     }
+    // URLSearchParams writes a space as "+", which only form decoding reads
+    // as a space; send %20, which every decoder reads the same (a literal "+"
+    // is already %2B, so this changes spaces only).
+    url.search = url.searchParams.toString().replace(/\+/g, "%20");
     return url.toString();
   }
 

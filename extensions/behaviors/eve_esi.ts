@@ -15,6 +15,8 @@
  * `If-None-Match`. A pause ESI imposes that outlasts `maxWaitSeconds` is
  * recorded as an `esi-hold` resource and honoured by later runs.
  *
+ * `ansiblexScan` lists the Ansiblex jump bridges a logged-in character can see.
+ *
  * Authenticated routes use EVE SSO: `ssoLogin` and `ssoComplete` log a
  * character in once (authorization code with PKCE), and its refresh token is
  * kept as a sensitive field in the vault. `request` with `characterId` then
@@ -326,6 +328,73 @@ const RequestResult = z.object({
 /** Stored form of a `request` result. */
 type RequestRecord = z.infer<typeof RequestResult>;
 
+const StructureInfo = z.object({
+  structureId: z.number(),
+  name: z.string(),
+  typeId: z.number().nullable().describe(
+    "Structure type (35841 = Ansiblex Jump Bridge); ESI may omit it",
+  ),
+  solarSystemId: z.number().describe("System the structure is in"),
+  ownerCorporationId: z.number(),
+  position: z.object({ x: z.number(), y: z.number(), z: z.number() })
+    .nullable(),
+  fromSystemName: z.string().nullable().describe(
+    'FROM in a "FROM » TO - label" name',
+  ),
+  toSystemName: z.string().nullable().describe(
+    'TO in a "FROM » TO - label" name: where the bridge leads',
+  ),
+  toSystemId: z.number().nullable().describe(
+    "toSystemName resolved with POST /universe/ids; null if not resolved",
+  ),
+  label: z.string().nullable().describe("Text after TO, if any"),
+  expiresAt: z.string().nullable(),
+  etag: z.string().nullable(),
+  source: z.enum(["esi", "not-modified", "stored"]),
+});
+
+/** Stored form of one structure looked up by `ansiblexScan`. */
+type StructureInfoRecord = z.infer<typeof StructureInfo>;
+
+const AnsiblexScan = z.object({
+  characterId: z.number().describe("Character the search ran as"),
+  scannedAt: z.string(),
+  compatibilityDate: z.string(),
+  tenant: z.string(),
+  search: z.object({
+    url: z.string(),
+    fetchedAt: z.string(),
+    expiresAt: z.string().nullable(),
+    etag: z.string().nullable(),
+    source: z.enum(["esi", "not-modified", "stored"]),
+    structureIds: z.array(z.number()).describe(
+      "Structures whose name contains the search text",
+    ),
+  }),
+  bridges: z.array(StructureInfo).describe(
+    "Ansiblex jump bridges, by structure id",
+  ),
+  otherStructures: z.array(StructureInfo).describe(
+    "Structures the search found that are not Ansiblexes",
+  ),
+  forbidden: z.array(z.number()).describe(
+    "Structures ESI refused (403: not on their access list)",
+  ),
+  missing: z.array(z.number()).describe("Structures ESI no longer knows (404)"),
+  unprocessed: z.array(z.number()).describe(
+    "Structures not looked up: maxStructures or maxForbidden reached",
+  ),
+  complete: z.boolean().describe(
+    "True when every structure found was looked up: bridges absent from this scan are gone. False: treat it as a partial list",
+  ),
+  importText: z.string().describe(
+    'Bridge names, one per line ("FROM » TO - label"), for a bridge-list importer',
+  ),
+});
+
+/** Stored form of an `ansiblexScan` result. */
+type AnsiblexScanRecord = z.infer<typeof AnsiblexScan>;
+
 const Hold = z.object({
   until: z.string().describe("Requests resume after this (ISO-8601)"),
   reason: z.string(),
@@ -493,6 +562,21 @@ const RequestArgs = z.object({
     "Scopes the route needs; checked against the token before sending, so a missing scope costs no ESI error budget",
   ),
   label: Label,
+});
+
+const AnsiblexScanArgs = z.object({
+  characterId: EntityId.describe(
+    "Character to search as (logged in with ssoLogin with the scopes esi-search.search_structures.v1 and esi-universe.read_structures.v1); it sees the bridges on its access lists",
+  ),
+  maxStructures: z.number().int().min(1).max(2000).default(500).describe(
+    "Most structures to look up in one run; the rest are listed as unprocessed",
+  ),
+  maxForbidden: z.number().int().min(1).max(50).default(10).describe(
+    "Stop looking structures up after this many 403s (each costs ESI error budget); the rest are listed as unprocessed",
+  ),
+  resolveDestinations: z.boolean().default(true).describe(
+    "Resolve destination system names to ids with POST /universe/ids",
+  ),
 });
 
 const SsoLoginArgs = z.object({
@@ -795,6 +879,91 @@ const isBadNamesBatch = badBatch(404, /ensure all ids are valid/i);
 const isBadAffiliationBatch = badBatch(400, /invalid character id/i);
 
 // ---------------------------------------------------------------------------
+// Ansiblex jump bridges
+// ---------------------------------------------------------------------------
+
+/** SDE type id of the Ansiblex Jump Bridge. */
+export const ANSIBLEX_TYPE_ID = 35841;
+
+/**
+ * Search text: the in-game bridge names read "FROM » TO - label". ESI's search
+ * needs at least 3 characters, so the spaces are part of it.
+ */
+export const ANSIBLEX_SEARCH = " \u00bb ";
+
+/** Scopes `ansiblexScan` needs. */
+export const ANSIBLEX_SCOPES = [
+  "esi-search.search_structures.v1",
+  "esi-universe.read_structures.v1",
+];
+
+/** Split a bridge name "FROM » TO - label" into its parts; null if it is not one. */
+export function parseBridgeName(
+  name: string,
+): { from: string; to: string; label: string | null } | null {
+  const m = /^\s*(\S+)\s*\u00bb\s*(\S+)(?:\s+-\s*(.*?))?\s*$/u.exec(name);
+  if (!m) return null;
+  return { from: m[1], to: m[2], label: m[3] ? m[3] : null };
+}
+
+/** `GET /universe/structures/{id}` body (checked against the 2026-08-18 spec). */
+type StructureBody = {
+  name?: unknown;
+  owner_id?: unknown;
+  solar_system_id?: unknown;
+  type_id?: unknown;
+  position?: { x?: unknown; y?: unknown; z?: unknown };
+};
+
+/** Validate a structure body and describe it; throws on a body without its required fields. */
+function describeStructure(
+  structureId: number,
+  body: StructureBody | undefined,
+  url: string,
+  status: number,
+): Omit<StructureInfoRecord, "expiresAt" | "etag" | "source"> {
+  if (
+    !body || typeof body.name !== "string" ||
+    !Number.isInteger(body.solar_system_id) || !Number.isInteger(body.owner_id)
+  ) {
+    throw new EsiError(
+      `ESI GET /universe/structures/${structureId}: response lacks name, solar_system_id or owner_id`,
+      status,
+      url,
+      JSON.stringify(body ?? null).slice(0, 500),
+    );
+  }
+  const p = body.position;
+  const position = p && typeof p.x === "number" && typeof p.y === "number" &&
+      typeof p.z === "number"
+    ? { x: p.x, y: p.y, z: p.z }
+    : null;
+  const parsed = parseBridgeName(body.name);
+  return {
+    structureId,
+    name: body.name,
+    typeId: Number.isInteger(body.type_id) ? body.type_id as number : null,
+    solarSystemId: body.solar_system_id as number,
+    ownerCorporationId: body.owner_id as number,
+    position,
+    fromSystemName: parsed?.from ?? null,
+    toSystemName: parsed?.to ?? null,
+    toSystemId: null,
+    label: parsed?.label ?? null,
+  };
+}
+
+/** An Ansiblex by type, or (when ESI omits the type) by its "FROM » TO" name. */
+function isAnsiblex(s: StructureInfoRecord): boolean {
+  return s.typeId === ANSIBLEX_TYPE_ID ||
+    (s.typeId === null && s.toSystemName !== null);
+}
+
+/** True when a stored copy is still before its Expires. */
+const fresh = (expiresAt: string | null | undefined): boolean =>
+  typeof expiresAt === "string" && Date.parse(expiresAt) > Date.now();
+
+// ---------------------------------------------------------------------------
 // EVE SSO
 // ---------------------------------------------------------------------------
 
@@ -1001,12 +1170,18 @@ const keepSov = { lifetime: "infinite" as const, garbageCollection: 48 };
 /** The `@telecommuting/eve-esi` behavior type. */
 export const behavior = {
   type: "@telecommuting/eve-esi",
-  version: "2026.12.13.1",
+  version: "2026.12.18.1",
   upgrades: [
     {
       toVersion: "2026.12.13.1",
       description:
         "Add optional EVE SSO arguments (clientId, clientSecret, callbackUrl, ssoMetadataUrl); existing values are unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.18.1",
+      description:
+        "Add the ansiblexScan method; global arguments are unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -1109,6 +1284,12 @@ export const behavior = {
     response: {
       description: "Result of the generic request method",
       schema: RequestResult,
+      ...keep,
+    },
+    ansiblex: {
+      description:
+        "Ansiblex jump bridges a character can see (ansiblex-<characterId>), from ESI's structure search and /universe/structures",
+      schema: AnsiblexScan,
       ...keep,
     },
     hold: {
@@ -1742,6 +1923,263 @@ export const behavior = {
             "response",
             instance,
             record,
+          );
+          return { dataHandles: [handle] };
+        }),
+    },
+
+    ansiblexScan: {
+      description:
+        'List the Ansiblex jump bridges a character can see: ESI structure search for " » " as the character, then each structure\'s name, system and owner, with destinations resolved to system ids (stored as ansiblex-<characterId>)',
+      kind: "read" as const,
+      arguments: AnsiblexScanArgs,
+      execute: (
+        args: z.infer<typeof AnsiblexScanArgs> & Injected,
+        context: MethodContext,
+      ): Promise<MethodResult> =>
+        withClient(context, args, async (client) => {
+          const g = context.globalArgs;
+          const characterId = args.characterId;
+          const instance = `ansiblex-${characterId}`;
+          const maxStructures = args.maxStructures ?? 500;
+          const maxForbidden = args.maxForbidden ?? 10;
+          const prev = context.readResource
+            ? await context.readResource(instance) as AnsiblexScanRecord | null
+            : null;
+          // A copy made under another compatibility date or tenant is not reused.
+          const comparable = prev !== null &&
+            prev.compatibilityDate === client.compatibilityDate &&
+            prev.tenant === g.tenant;
+
+          // The token is checked (scopes) and refreshed only when a request is sent.
+          let accessToken: string | undefined;
+          const bearer = async (): Promise<string> => {
+            accessToken ??= (await accessTokenFor(
+              context,
+              args,
+              characterId,
+              ANSIBLEX_SCOPES,
+            )).token;
+            return accessToken;
+          };
+
+          // 1. The search, cached like any GET.
+          const searchPath = `/characters/${characterId}/search`;
+          const searchQuery = {
+            categories: "structure",
+            search: ANSIBLEX_SEARCH,
+            strict: "false",
+          };
+          const searchUrl = client.buildUrl(searchPath, searchQuery);
+          const prevSearch = comparable && prev.search.url === searchUrl
+            ? prev.search
+            : null;
+          let search: AnsiblexScanRecord["search"];
+          if (prevSearch && fresh(prevSearch.expiresAt)) {
+            search = { ...prevSearch, source: "stored" };
+          } else {
+            const resp = await client.get<{ structure?: unknown }>(searchPath, {
+              query: searchQuery,
+              etag: prevSearch?.etag ?? null,
+              accessToken: await bearer(),
+            });
+            const fetchedAt = new Date().toISOString();
+            if (resp.status === 304 && prevSearch) {
+              search = {
+                ...prevSearch,
+                fetchedAt,
+                expiresAt: resp.expiresAt,
+                etag: resp.etag ?? prevSearch.etag,
+                source: "not-modified",
+              };
+            } else {
+              const ids = resp.data?.structure ?? [];
+              if (
+                !Array.isArray(ids) || !ids.every((id) => Number.isInteger(id))
+              ) {
+                throw new EsiError(
+                  `ESI GET ${searchPath}: structure is not an array of ids`,
+                  resp.status,
+                  resp.url,
+                  JSON.stringify(resp.data ?? null).slice(0, 500),
+                );
+              }
+              search = {
+                url: searchUrl,
+                fetchedAt,
+                expiresAt: resp.expiresAt,
+                etag: resp.etag,
+                source: "esi",
+                structureIds: [...new Set(ids as number[])].sort((a, b) =>
+                  a - b
+                ),
+              };
+            }
+          }
+          context.logger.info("search: {count} structure(s) ({source})", {
+            count: search.structureIds.length,
+            source: search.source,
+          });
+
+          // 2. Each structure, reusing a copy still before its Expires and
+          // revalidating an expired one with its ETag.
+          const previous = new Map<number, StructureInfoRecord>();
+          if (comparable) {
+            for (const s of [...prev.bridges, ...prev.otherStructures]) {
+              previous.set(s.structureId, s);
+            }
+          }
+          const looked: StructureInfoRecord[] = [];
+          const forbidden: number[] = [];
+          const missing: number[] = [];
+          const unprocessed: number[] = [];
+          let sent = search.source !== "stored";
+          for (const id of search.structureIds) {
+            if (
+              looked.length + missing.length + forbidden.length >=
+                maxStructures || forbidden.length >= maxForbidden
+            ) {
+              unprocessed.push(id);
+              continue;
+            }
+            const old = previous.get(id);
+            if (old && fresh(old.expiresAt)) {
+              looked.push({ ...old, source: "stored" });
+              continue;
+            }
+            const path = `/universe/structures/${id}`;
+            let resp;
+            try {
+              sent = true;
+              resp = await client.get<StructureBody>(path, {
+                etag: old?.etag ?? null,
+                accessToken: await bearer(),
+              });
+            } catch (err) {
+              if (err instanceof EsiError && err.status === 403) {
+                forbidden.push(id);
+                continue;
+              }
+              if (err instanceof EsiError && err.status === 404) {
+                missing.push(id);
+                continue;
+              }
+              throw err;
+            }
+            if (resp.status === 304 && old) {
+              looked.push({
+                ...old,
+                expiresAt: resp.expiresAt,
+                etag: resp.etag ?? old.etag,
+                source: "not-modified",
+              });
+              continue;
+            }
+            const info = describeStructure(
+              id,
+              resp.data,
+              resp.url,
+              resp.status,
+            );
+            looked.push({
+              ...info,
+              // Keep a destination resolved earlier for the same name.
+              toSystemId: old && old.toSystemName === info.toSystemName
+                ? old.toSystemId
+                : null,
+              expiresAt: resp.expiresAt,
+              etag: resp.etag,
+              source: "esi",
+            });
+          }
+          if (forbidden.length >= maxForbidden && unprocessed.length > 0) {
+            context.logger.warning(
+              "stopped after {forbidden} refused structure(s) (maxForbidden); {count} not looked up",
+              { forbidden: forbidden.length, count: unprocessed.length },
+            );
+          } else if (unprocessed.length > 0) {
+            context.logger.warning(
+              "looked up {max} structure(s) (maxStructures); {count} not looked up",
+              { max: maxStructures, count: unprocessed.length },
+            );
+          }
+
+          const bridges = looked.filter(isAnsiblex);
+          const otherStructures = looked.filter((s) => !isAnsiblex(s));
+
+          // 3. Destination names to system ids (public route, batches of 500).
+          if (args.resolveDestinations !== false) {
+            const names = [
+              ...new Set(
+                bridges.filter((b) => b.toSystemId === null && b.toSystemName)
+                  .map((b) => b.toSystemName as string),
+              ),
+            ];
+            const ids = new Map<string, number>();
+            for (let i = 0; i < names.length; i += 500) {
+              sent = true;
+              const resp = await client.post<
+                { systems?: Array<{ id: number; name: string }> }
+              >("/universe/ids", names.slice(i, i + 500));
+              for (const s of resp.data?.systems ?? []) {
+                ids.set(s.name.toLowerCase(), s.id);
+              }
+            }
+            for (const b of bridges) {
+              if (b.toSystemId === null && b.toSystemName) {
+                b.toSystemId = ids.get(b.toSystemName.toLowerCase()) ?? null;
+              }
+            }
+            const unresolved = bridges.filter((b) =>
+              b.toSystemName && b.toSystemId === null
+            );
+            if (unresolved.length > 0) {
+              context.logger.warning(
+                "{count} destination name(s) did not resolve to a system: {names}",
+                {
+                  count: unresolved.length,
+                  names: unresolved.map((b) => b.toSystemName).join(", "),
+                },
+              );
+            }
+          }
+
+          if (!sent) {
+            context.logger.info(
+              "{instance}: everything fresh until its Expires; nothing sent or stored",
+              { instance },
+            );
+            return { dataHandles: [] };
+          }
+          const record: AnsiblexScanRecord = {
+            characterId,
+            scannedAt: new Date().toISOString(),
+            compatibilityDate: client.compatibilityDate,
+            tenant: g.tenant,
+            search,
+            bridges,
+            otherStructures,
+            forbidden,
+            missing,
+            unprocessed,
+            complete: forbidden.length === 0 && unprocessed.length === 0,
+            importText: bridges.filter((b) => b.toSystemName !== null)
+              .map((b) => b.name).join("\n"),
+          };
+          const handle = await context.writeResource(
+            "ansiblex",
+            instance,
+            record,
+          );
+          context.logger.info(
+            "{bridges} Ansiblex bridge(s), {others} other structure(s), {forbidden} refused, {missing} gone, {unprocessed} not looked up",
+            {
+              bridges: bridges.length,
+              others: otherStructures.length,
+              forbidden: forbidden.length,
+              missing: missing.length,
+              unprocessed: unprocessed.length,
+            },
           );
           return { dataHandles: [handle] };
         }),

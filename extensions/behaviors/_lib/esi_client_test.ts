@@ -127,6 +127,11 @@ Deno.test("buildUrl keeps requests on the ESI host", () => {
     c.buildUrl("/markets/10000002/history", { type_id: 34, ids: [1, 2] }),
     "https://esi.evetech.net/markets/10000002/history?type_id=34&ids=1%2C2",
   );
+  // Spaces go out as %20, a literal "+" as %2B.
+  assertEquals(
+    c.buildUrl("/characters/1/search", { search: " \u00bb ", q: "a+b" }),
+    "https://esi.evetech.net/characters/1/search?search=%20%C2%BB%20&q=a%2Bb",
+  );
 });
 
 Deno.test("spaces requests by the minimum interval, never below 50 ms", async () => {
